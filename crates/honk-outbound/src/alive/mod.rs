@@ -302,7 +302,7 @@ impl AliveDialerSet {
             routed_udp_connectivity_callback: RwLock::default(),
             resolver: RwLock::new(None),
             base_cooldown: Duration::from_secs(5),
-            max_cooldown: Duration::from_secs(20),
+            max_cooldown: Duration::from_secs(10),
             trigger_tx: tx,
             trigger_rx: Mutex::new(Some(rx)),
             trigger_pending: Mutex::new(HashMap::new()),
