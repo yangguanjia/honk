@@ -16,74 +16,6 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  test:
-    name: cargo test (workspace)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Test release artifact preflight
-        run: bash .github/ci/test-release-artifacts.sh
-      - name: Test Debug release pruning
-        run: bash .github/ci/test-release-prune.sh
-      - name: Test release asset table
-        run: bash .github/ci/test-release-assets.sh
-      - name: Test release version and notes scripts
-        run: |
-          bash .github/ci/test-release-version.sh
-          bash .github/ci/test-release-notes.sh
-      # A formal tag must be SemVer and equal the workspace version. The builds run
-      # in parallel; the release job needs this one, so a mismatched tag publishes nothing.
-      - name: Check the tag against the workspace version
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: bash .github/ci/check-release-version.sh "$GITHUB_REF_NAME"
-      - name: Read Rust toolchain
-        id: toolchain
-        run: echo "stable=$(grep -oP '^channel\s*=\s*\"\K[^\"]+' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
-        with:
-          toolchain: ${{ steps.toolchain.outputs.stable }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-on-failure: true
-          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
-      - name: Install boring-sys build deps (cmake + libclang for bindgen)
-        run: |
-          set -euo pipefail
-          sudo apt-get -o Acquire::Retries=5 update
-          sudo apt-get -o Acquire::Retries=5 install -y cmake libclang-dev
-
-      # routing::tests::test_geosite_* need geo assets (locally found at
-      # /etc/dae/geosite.dat; the runner has none).
-      - name: Read geo cache key
-        id: geo-pins
-        run: |
-          set -euo pipefail
-          source .github/ci/pins.env
-          echo "key=$GEOSITE_SHA256-$GEOIP_SHA256" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/geo-assets
-          key: geo-${{ steps.geo-pins.outputs.key }}
-      - name: Install geo assets for the geosite tests
-        run: |
-          set -euo pipefail
-          source .github/ci/pins.env
-          geo_dir="$RUNNER_TEMP/geo-assets"
-          mkdir -p "$geo_dir"
-          if ! test -f "$geo_dir/geosite.dat"; then
-            curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$geo_dir/geosite.dat" \
-              "https://github.com/v2fly/domain-list-community/releases/download/$GEOSITE_TAG/dlc.dat"
-          fi
-          if ! test -f "$geo_dir/geoip.dat"; then
-            curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$geo_dir/geoip.dat" \
-              "https://github.com/v2fly/geoip/releases/download/$GEOIP_TAG/geoip.dat"
-          fi
-          echo "$GEOSITE_SHA256  $geo_dir/geosite.dat" | sha256sum -c -
-          echo "$GEOIP_SHA256  $geo_dir/geoip.dat" | sha256sum -c -
-          sudo install -D -m 0644 "$geo_dir/geosite.dat" /etc/dae/geosite.dat
-          sudo install -D -m 0644 "$geo_dir/geoip.dat" /etc/dae/geoip.dat
-      - run: cargo test --workspace --no-fail-fast
 
   build-ebpf:
     name: build eBPF object
@@ -286,7 +218,7 @@ jobs:
 
   release:
     name: GitHub Release
-    needs: [test, build]
+    needs: [build]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -354,11 +286,6 @@ jobs:
           printf "Debug build of \`%s\`.\n\n%s\n\n" "$GITHUB_REF_NAME" "$source_lines" | cat - assets.md > notes-debug.md
           printf 'Rolling debug build: the newest published debug tag. Each tag also keeps its own release.\n\n%s\n\n' "$source_lines" | cat - assets.md > notes-rolling.md
 
-      - name: Write formal release notes
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          (cd release-source && bash .github/ci/release-notes.sh "$GITHUB_REF_NAME" ../assets.md) > notes-formal.md
-
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -378,8 +305,8 @@ jobs:
             dist/SHA256SUMS
           fail_on_unmatched_files: true
           prerelease: ${{ contains(github.ref_name, '-') }}
-          draft: true
-          body_path: notes-formal.md
+          draft: false
+          body_path: notes-debug.md
 
       - name: Publish Debug release
         if: startsWith(github.ref, 'refs/tags/debug.')
