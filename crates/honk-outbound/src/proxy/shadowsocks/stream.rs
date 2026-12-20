@@ -241,16 +241,30 @@ impl<T: SsTransport> std::fmt::Debug for SsStream<T> {
 impl<T: SsTransport> SsStream<T> {
     fn poll_prologue(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if let Some(fut) = self.recv_prologue.as_mut() {
-            let (read_half, cipher, nonce, first) = ready!(fut.as_mut().poll(cx))?;
-            self.read_half = Some(read_half);
-            self.recv_cipher = Some(cipher);
-            self.recv_nonce = nonce;
-            self.recv_prologue = None;
-            self.prefill_plaintext(&first);
-            if !first.is_empty() {
-                self.peer_authenticated = true;
-                self.observe_pressure();
+            match fut.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => {
+                    self.recv_prologue = None;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok((read_half, cipher, nonce, first))) => {
+                    self.read_half = Some(read_half);
+                    self.recv_cipher = Some(cipher);
+                    self.recv_nonce = nonce;
+                    self.recv_prologue = None;
+                    self.prefill_plaintext(&first);
+                    if !first.is_empty() {
+                        self.peer_authenticated = true;
+                        self.observe_pressure();
+                    }
+                }
             }
+        }
+        if self.read_half.is_none() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "ss stream prologue failed",
+            )));
         }
         Poll::Ready(Ok(()))
     }
@@ -392,7 +406,8 @@ impl<T: SsTransport> AsyncRead for SsStream<T> {
             let tag_len = this.tag_len();
             let n = {
                 let read_half = this.read_half.as_mut().expect("prologue completed");
-                let mut read_buf = ReadBuf::new(out.initialize_unfilled());
+                let cap = out.remaining().min(this.recv_buf.len());
+                let mut read_buf = ReadBuf::new(&mut out.initialize_unfilled()[..cap]);
                 match Pin::new(read_half).poll_read(cx, &mut read_buf) {
                     Poll::Ready(Ok(())) => read_buf.filled().len(),
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -410,7 +425,13 @@ impl<T: SsTransport> AsyncRead for SsStream<T> {
                 io::Error::new(io::ErrorKind::InvalidData, crate::proxy::NodeFailure(e))
             })?;
             if n == 0 {
-                // Clean EOF (the fast path runs only with an empty carry).
+                if this.recv_pending_len.is_some() {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "ss stream closed mid-chunk",
+                    )));
+                }
+                // Clean EOF (the fast path runs only with an empty carry and no pending chunk).
                 return Poll::Ready(Ok(()));
             }
             if rest > 0 {
@@ -530,7 +551,16 @@ impl LegacyPrologue {
         mut read_half: R,
     ) -> io::Result<(R, AeadCipher, Vec<u8>, Vec<u8>)> {
         let mut recv_salt = vec![0u8; self.conf.salt_len];
-        read_half.read_exact(&mut recv_salt).await?;
+        read_half.read_exact(&mut recv_salt).await.map_err(|e| {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "ss prologue: server closed before salt",
+                )
+            } else {
+                e
+            }
+        })?;
         let mut recv_subkey = vec![0u8; self.conf.key_len];
         hkdf_sha1_derive(&self.master_key, &recv_salt, &mut recv_subkey);
         let recv_cipher = AeadCipher::new(&self.method, &recv_subkey)

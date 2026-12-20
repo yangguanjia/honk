@@ -6,6 +6,21 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 Entries live in [changes/](changes/) until release.
 
+## [0.1.0-beta.9] - 2026-12-20
+
+### Changed
+
+- DNS `TcpPool` and `DotPool` now enforce a 5-second idle TTL (`IDLE_STREAM_TTL`) on pooled streams, evicting stale idle connections during both checkout and routine background reaping (`reap_idle`) with all stream drops deferred outside lock scopes.
+- Domain reality verification (`dial_mode: domain`) now queries the connection's own IP address family first and short-circuits the opposite family whenever the own-family answer already decides the verification outcome, eliminating unnecessary dual-stack handshake stalls while preserving `OtherFamilyOnly` semantics.
+- Shadowsocks legacy prologue errors now wrap premature EOF with explicit context (`ss prologue: server closed before salt`) for clearer transport diagnostics.
+
+### Fixed
+
+- Proxied DNS-over-TCP and DoT transports no longer exhaust all retry attempts against stale idle streams and return spurious `SERVFAIL` (`early eof`); on exchange failure, `reset` now drains only streams idled before the failing attempt started and retries force a fresh dial.
+- TCP and packet sniffing now enforce the TLS 1.0–1.3 record version range (`0x0301..=0x0304`) consistently in both `sniff_required_len` and `parse_tls_sni`, preventing non-TLS binary protocols starting with `0x16` from stalling until `SNIFF_TIMEOUT`.
+- HTTP `Host` header sniffing (`parse_http_host`) now slices at `\r\n\r\n` before UTF-8 decoding so HTTP requests carrying binary payloads in the initial TCP segment are still sniffed accurately.
+- Hardened Shadowsocks `SsStream`: fast-path reads now cap the underlying read slice to the staging buffer capacity, report `UnexpectedEof` on mid-chunk truncation, and fuse prologue failures cleanly to prevent panics on subsequent polls.
+
 ## [0.1.0-beta.7] - 2026-11-24
 
 ### Added

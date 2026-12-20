@@ -167,6 +167,12 @@ fn sniff_required_len(data: &[u8]) -> usize {
         return 1;
     }
     if data[0] == 0x16 {
+        if data.len() >= 2 && data[1] != 0x03 {
+            return data.len();
+        }
+        if data.len() >= 3 && !(0x01..=0x04).contains(&data[2]) {
+            return data.len();
+        }
         if data.len() < 5 {
             return 5;
         }
@@ -232,8 +238,9 @@ fn parse_tls_sni(data: &[u8]) -> Option<String> {
     let version = u16::from_be_bytes([data[pos], data[pos + 1]]);
     pos += 2;
 
-    // Accept TLS 1.0 - 1.3
-    if version < 0x0301 {
+    // Accept TLS 1.0 - 1.3 record versions only (rejects SSL 3.0 and non-TLS
+    // binary protocols that happen to start with 0x16).
+    if !(0x0301..=0x0304).contains(&version) {
         return None;
     }
 
@@ -405,7 +412,11 @@ fn parse_sni_extension(data: &[u8]) -> Option<String> {
 
 /// Parse HTTP request and extract the Host header.
 fn parse_http_host(data: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(data).ok()?;
+    let headers = data
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map_or(data, |end| &data[..end]);
+    let text = std::str::from_utf8(headers).ok()?;
 
     if !text.starts_with("GET ")
         && !text.starts_with("POST ")
@@ -682,6 +693,28 @@ mod tests {
         assert!(!is_valid_hostname("-bad.com"));
         assert!(!is_valid_hostname("bad-.com"));
         assert!(!is_valid_hostname("invalid_domain.com"));
+    }
+
+    #[test]
+    fn test_parse_http_host_with_binary_post_body() {
+        let mut data =
+            b"POST /upload HTTP/1.1\r\nHost: upload.example.com\r\nContent-Type: application/octet-stream\r\n\r\n"
+                .to_vec();
+        // Raw binary payload (invalid UTF-8) in the same TCP segment as the HTTP headers.
+        data.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x80, 0xFE]);
+        assert_eq!(parse_http_host(&data), Some("upload.example.com".to_string()));
+    }
+
+    #[test]
+    fn test_non_tls_binary_prefix_is_not_treated_as_tls() {
+        // Non-TLS binary protocol starting with 0x16 outside TLS 0x0301..=0x0304.
+        let binary = [0x16, 0xF1, 0x03, 0x01, 0x20, 0x01, 0x00, 0x01, 0x1C];
+        assert_eq!(sniff_required_len(&binary), binary.len());
+        assert_eq!(parse_tls_sni(&binary), None);
+        // SSL 3.0 (0x0300) is also rejected consistently.
+        let ssl3 = [0x16, 0x03, 0x00, 0x00, 0x20, 0x01, 0x00, 0x00, 0x1C];
+        assert_eq!(sniff_required_len(&ssl3), ssl3.len());
+        assert_eq!(parse_tls_sni(&ssl3), None);
     }
 
     #[test]
