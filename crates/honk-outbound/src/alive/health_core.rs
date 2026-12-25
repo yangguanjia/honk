@@ -38,6 +38,7 @@ pub const DEFAULT_TRAFFIC_FAILURE_DATA_UDP: u32 = 50;
 pub const DEFAULT_RECOVERY_SUCCESSES: u32 = 2;
 pub const DEFAULT_BASE_COOLDOWN_SECS: u64 = 5;
 pub const DEFAULT_MAX_COOLDOWN_SECS: u64 = 300;
+pub const DEFAULT_MAX_PROBE_BACKOFF_FAILURES: u32 = 10;
 
 // ---------------------------------------------------------------------------
 // High-tolerance mode constants (`high_tolerance: true`, p_loss = 0.50 stress model)
@@ -195,6 +196,14 @@ pub const fn should_revive(high_tolerance: bool, consecutive_successes: u32) -> 
     consecutive_successes >= recovery_successes_needed(high_tolerance)
 }
 
+/// Whether a node should transition to the `stopped` deep-backoff state.
+/// - Default mode (`high_tolerance == false`): matches upstream `beta.8` (`>= 10`).
+/// - High-tolerance mode (`high_tolerance == true`): NEVER stops probing, keeping
+///   the capped `8s` Foster-Lyapunov probe cadence active indefinitely.
+pub const fn should_stop_probing(high_tolerance: bool, consecutive_failures: u32) -> bool {
+    !high_tolerance && consecutive_failures >= DEFAULT_MAX_PROBE_BACKOFF_FAILURES
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,5 +268,20 @@ mod tests {
 
         assert!(!should_mark_dead(9, 10));
         assert!(should_mark_dead(10, 10));
+    }
+
+    #[test]
+    fn should_stop_probing_respects_mode_and_never_stops_in_high_tolerance() {
+        for failures in 0..DEFAULT_MAX_PROBE_BACKOFF_FAILURES {
+            assert!(!should_stop_probing(false, failures));
+            assert!(!should_stop_probing(true, failures));
+        }
+        assert!(should_stop_probing(false, DEFAULT_MAX_PROBE_BACKOFF_FAILURES));
+        assert!(should_stop_probing(false, 100));
+        assert!(should_stop_probing(false, u32::MAX));
+
+        assert!(!should_stop_probing(true, DEFAULT_MAX_PROBE_BACKOFF_FAILURES));
+        assert!(!should_stop_probing(true, 100));
+        assert!(!should_stop_probing(true, u32::MAX));
     }
 }

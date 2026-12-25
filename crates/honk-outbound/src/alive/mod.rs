@@ -64,7 +64,8 @@ impl IpVersion {
 
 pub const ALIVE_STATES_PER_NODE: usize = ProbeDomain::count() * IpVersion::count();
 
-const MAX_PROBE_BACKOFF_FAILURES: u32 = 10;
+#[cfg(test)]
+const MAX_PROBE_BACKOFF_FAILURES: u32 = health_core::DEFAULT_MAX_PROBE_BACKOFF_FAILURES;
 /// Consecutive probe successes required to revive a dead node (prevents transient SYN flaps).
 const RECOVERY_SUCCESSES_NEEDED: u32 = 2;
 /// Startup grace window during which non-forced failures do not count toward node death.

@@ -1,8 +1,8 @@
 use super::collection::{SLOW_DIAL_STREAK_MAX, TrafficVerdict};
 use super::health_core;
 use super::{
-    AliveDialerSet, EMERGENCY_PROBE_COOLDOWN, GRACE_PERIOD, HealthSignal, IpVersion,
-    MAX_PROBE_BACKOFF_FAILURES, ProbeDomain, alive_index,
+    AliveDialerSet, EMERGENCY_PROBE_COOLDOWN, GRACE_PERIOD, HealthSignal, IpVersion, ProbeDomain,
+    alive_index,
 };
 use honk_config::config::{BLOCK_NODE_ID, DIRECT_NODE_ID};
 use std::time::{Duration, Instant};
@@ -400,7 +400,7 @@ impl AliveDialerSet {
                     e.last_failure_at = Some(now);
                 }
                 e.cooldown_until = now + self.effective_probe_backoff(e.consecutive_failures);
-                if e.consecutive_failures >= MAX_PROBE_BACKOFF_FAILURES {
+                if health_core::should_stop_probing(ht, e.consecutive_failures) {
                     e.stopped = true;
                 }
                 if health_core::should_mark_dead(e.consecutive_failures, threshold) {

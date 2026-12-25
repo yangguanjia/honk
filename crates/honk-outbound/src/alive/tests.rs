@@ -4770,3 +4770,50 @@ async fn dual_udp_success_retains_both_rtts_without_condemning_non_h3_udp() {
         }
     }
 }
+
+#[test]
+fn high_tolerance_never_sets_stopped_even_after_100_probe_failures() {
+    let idx = alive_index(ProbeDomain::Tcp, IpVersion::V4);
+
+    // Default mode (high_tolerance: false): stops at >= 10 consecutive failures.
+    let default_set = AliveDialerSet::new();
+    let n_default = id(290);
+    default_set.register_node(n_default, "default".into(), Some("127.0.0.1:1".into()));
+    default_set.node_registered_at.write().remove(&n_default);
+    for _ in 0..MAX_PROBE_BACKOFF_FAILURES {
+        default_set.apply_signal(HealthSignal::ProbeFailure(
+            n_default,
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+        ));
+    }
+    assert!(
+        default_set.store().read_state(n_default, idx).stopped,
+        "default mode must set stopped=true at >= 10 consecutive probe failures"
+    );
+
+    // High-tolerance mode (high_tolerance: true): NEVER sets stopped even after 100 failures.
+    let ht_set = AliveDialerSet::new();
+    ht_set.set_high_tolerance(true);
+    let n_ht = id(291);
+    ht_set.register_node(n_ht, "ht".into(), Some("127.0.0.1:1".into()));
+    ht_set.node_registered_at.write().remove(&n_ht);
+    for _ in 0..100 {
+        // Expire the 5s debounce window between failures so every failure increments the counter.
+        ht_set.store().with_node_state(n_ht, |node| {
+            node[idx].last_failure_at = None;
+        });
+        ht_set.apply_signal(HealthSignal::ProbeFailure(
+            n_ht,
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+        ));
+    }
+    let state = ht_set.store().read_state(n_ht, idx);
+    assert_eq!(state.consecutive_failures, 100);
+    assert!(!state.alive, "node should be marked dead after 100 failures");
+    assert!(
+        !state.stopped,
+        "high_tolerance mode must NEVER set stopped=true even after 100 failures"
+    );
+}
