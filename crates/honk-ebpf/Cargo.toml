@@ -1,4 +1,6 @@
 
+[workspace]
+
 [package]
 name = "honk-ebpf"
 version = "0.0.1-alpha"
