@@ -8,11 +8,20 @@ use std::sync::{Once, OnceLock};
 use std::task::Poll;
 use tokio::net::UdpSocket;
 
-#[derive(Default)]
 pub(super) struct Receiver {
     queue: OnceLock<Option<Mutex<Queue>>>,
     full: AtomicBool,
     tuned: Once,
+}
+
+impl Default for Receiver {
+    fn default() -> Self {
+        Self {
+            queue: OnceLock::new(),
+            full: AtomicBool::new(false),
+            tuned: Once::new(),
+        }
+    }
 }
 
 // Linux doubles SO_RCVBUF requests. Bound the effective target to 1/1024

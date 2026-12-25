@@ -14,6 +14,7 @@ mod policy_state;
 pub mod probe;
 mod retirement;
 mod startup;
+pub mod tc_policy_core;
 pub(crate) use startup::start_backend;
 pub mod userspace;
 #[cfg(target_os = "linux")]

@@ -70,6 +70,7 @@ pub struct AuxiliaryIdentity {
     pub incarnation: u64,
     pub last_seen_ns: u64,
     pub decision_token: u32,
+    pub ifindex: u32,
 }
 
 #[inline(always)]
@@ -116,6 +117,7 @@ pub fn redirect_identity(key: &RedirectTuple) -> Option<AuxiliaryIdentity> {
             incarnation: (&raw const (*value).incarnation).read_volatile(),
             last_seen_ns: (&raw const (*value).last_seen_ns).read_volatile(),
             decision_token: (&raw const (*value).decision_token).read_volatile(),
+            ifindex: (&raw const (*value).ifindex).read_volatile(),
         })
     })
 }
@@ -128,6 +130,7 @@ pub fn handoff_identity(key: &TuplesKey) -> Option<AuxiliaryIdentity> {
             incarnation: (&raw const (*value).incarnation).read_volatile(),
             last_seen_ns: (&raw const (*value).last_seen_ns).read_volatile(),
             decision_token: (&raw const (*value).result.decision_token).read_volatile(),
+            ifindex: 0,
         })
     })
 }

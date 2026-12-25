@@ -25,6 +25,9 @@ use super::interface_state::{self, InterfaceState, SysctlWrite};
 use crate::ebpf::PolicyBackend;
 use crate::ebpf::interface::status::{BindFailure, ReconcileStep};
 use crate::ebpf::interface::{self, ApplyReport, BindingSnapshot, InterfacePlan, Topology};
+use crate::ebpf::tc_policy_core::{
+    BatchOrder, LinkLifecycle, RetrySchedule, TcPolicyInput, TcPolicyState,
+};
 use crate::netlink::{RTM_DELLINK, RTM_NEWLINK};
 
 // A captive-portal login may add only a default route to an already-up link.
@@ -240,31 +243,73 @@ async fn run(
     let mut buf = [0u8; 8192];
     let mut network_state = read_network_state(&config).await;
     let mut netlink_retry_at = tokio::time::Instant::now();
+    let mut fast_retry_at: Option<Instant> = None;
+    let mut policy = TcPolicyState::initial();
     let notification_queue = commands.clone();
     let mut watch = Watch::new(ebpf, config, commands, reconciler, degradations, state);
 
     // Interface-dependent state may have changed before the watcher was ready;
     // the control-plane refresh is content-deduplicated.
-    watch.reconcile_and_notify(true, true).await;
+    execute_policy_input(
+        &mut policy,
+        TcPolicyInput::SteadyTick,
+        &mut watch,
+        &mut network_state,
+        &mut fast_retry_at,
+    )
+    .await;
     loop {
         tokio::select! {
             biased;
             _ = stop.changed() => break,
             permit = notification_queue.reserve(), if watch.pending_notification => {
                 match permit {
-                    Ok(permit) => { permit.send(crate::control::ControlCommand::NetworkChanged); }
-                    Err(_) => debug!("control plane stopped before network-change refresh"),
+                    Ok(permit) => {
+                        permit.send(crate::control::ControlCommand::NetworkChanged);
+                        let (next, _) = policy.step(TcPolicyInput::NotificationSent);
+                        policy = next;
+                    }
+                    Err(_) => {
+                        debug!("control plane stopped before network-change refresh");
+                        let (next, _) = policy.step(TcPolicyInput::ControlPlaneClosed);
+                        policy = next;
+                    }
                 }
-                watch.pending_notification = false;
+                watch.pending_notification = policy.pending_network_changed;
             }
             _ = ticker.tick() => {
-                let changed = update_network_state(&watch.config, &mut network_state).await;
-                watch.reconcile_and_notify(changed, true).await;
+                fast_retry_at = None;
+                execute_policy_input(
+                    &mut policy,
+                    TcPolicyInput::SteadyTick,
+                    &mut watch,
+                    &mut network_state,
+                    &mut fast_retry_at,
+                )
+                .await;
+            }
+            _ = fast_retry_due(fast_retry_at) => {
+                fast_retry_at = None;
+                execute_policy_input(
+                    &mut policy,
+                    TcPolicyInput::FastRetryDue,
+                    &mut watch,
+                    &mut network_state,
+                    &mut fast_retry_at,
+                )
+                .await;
             }
             // The second write of a late device's sysctls, after its udev run;
             // without this a quiet host would wait for the ticker.
             _ = sysctl_due(watch.state.sysctl_due()) => {
-                watch.reconcile_and_notify(false, false).await;
+                execute_policy_input(
+                    &mut policy,
+                    TcPolicyInput::SysctlDue,
+                    &mut watch,
+                    &mut network_state,
+                    &mut fast_retry_at,
+                )
+                .await;
             }
             guard = readable(async_fd.as_ref(), netlink_retry_at) => {
                 // A transient read failure must not kill the watcher: the
@@ -282,8 +327,21 @@ async fn run(
                         if drained.empty {
                             guard.clear_ready();
                         }
-                        let changed = update_network_state(&watch.config, &mut network_state).await;
-                        watch.reconcile_and_notify(changed, drained.verify()).await;
+                        let input = if drained.link_event || drained.overrun {
+                            TcPolicyInput::NetlinkLinkEvent {
+                                verify: drained.verify(),
+                            }
+                        } else {
+                            TcPolicyInput::NetlinkNonLinkEvent
+                        };
+                        execute_policy_input(
+                            &mut policy,
+                            input,
+                            &mut watch,
+                            &mut network_state,
+                            &mut fast_retry_at,
+                        )
+                        .await;
                     }
                     Ok(Err(e)) => {
                         debug!("interface watcher: netlink recv failed: {}", e);
@@ -296,6 +354,83 @@ async fn run(
         }
     }
     debug!("interface watcher stopped");
+}
+
+async fn execute_policy_input(
+    policy: &mut TcPolicyState,
+    input: TcPolicyInput,
+    watch: &mut Watch,
+    network_state: &mut Option<NetworkState>,
+    fast_retry_at: &mut Option<Instant>,
+) {
+    let (next, out) = policy.step(input);
+    *policy = next;
+    match out.batch_order {
+        BatchOrder::NoBatch => {}
+        BatchOrder::ReconcileFirstThenUpdateNetworkState => {
+            let outcome = watch.reconcile_outcome(out.verify).await;
+            let (next, outcome_out) = policy.step(outcome);
+            *policy = next;
+            apply_retry_schedule(outcome_out.retry_schedule, fast_retry_at);
+            let changed = update_network_state(&watch.config, network_state).await;
+            let (next, _) = policy.step(TcPolicyInput::NetworkStateObserved { changed });
+            *policy = next;
+        }
+        BatchOrder::UpdateNetworkStateThenReconcile => {
+            let changed = update_network_state(&watch.config, network_state).await;
+            let (next, _) = policy.step(TcPolicyInput::NetworkStateObserved { changed });
+            *policy = next;
+            let outcome = watch.reconcile_outcome(out.verify).await;
+            let (next, outcome_out) = policy.step(outcome);
+            *policy = next;
+            apply_retry_schedule(outcome_out.retry_schedule, fast_retry_at);
+        }
+        BatchOrder::ReconcileOnly => {
+            let outcome = watch.reconcile_outcome(out.verify).await;
+            let (next, outcome_out) = policy.step(outcome);
+            *policy = next;
+            apply_retry_schedule(outcome_out.retry_schedule, fast_retry_at);
+        }
+    }
+    watch.pending_notification |= policy.pending_network_changed;
+    if watch.pending_notification {
+        match watch
+            .commands
+            .try_send(crate::control::ControlCommand::NetworkChanged)
+        {
+            Ok(()) => {
+                let (next, _) = policy.step(TcPolicyInput::NotificationSent);
+                *policy = next;
+                watch.pending_notification = false;
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {}
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                let (next, _) = policy.step(TcPolicyInput::ControlPlaneClosed);
+                *policy = next;
+                watch.pending_notification = false;
+                debug!("control plane stopped before network-change refresh");
+            }
+        }
+    }
+}
+
+fn apply_retry_schedule(schedule: RetrySchedule, fast_retry_at: &mut Option<Instant>) {
+    match schedule {
+        RetrySchedule::FastBackoffMs(ms) => {
+            *fast_retry_at = Some(Instant::now() + Duration::from_millis(ms));
+        }
+        RetrySchedule::Quiescent | RetrySchedule::SteadyReconcileMs(_) => {
+            *fast_retry_at = None;
+        }
+    }
+}
+
+/// Never ready when no churn-only fast retry is armed.
+async fn fast_retry_due(due: Option<Instant>) {
+    match due {
+        Some(due) => tokio::time::sleep_until(due).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Never ready when nothing is owed. A due time that has passed (the last
@@ -321,25 +456,35 @@ async fn readable<'a>(
     async_fd.readable().await
 }
 
-async fn read_network_state(config: &crate::control::PublishedGenerationHandle) -> NetworkState {
+async fn read_network_state(
+    config: &crate::control::PublishedGenerationHandle,
+) -> Option<NetworkState> {
     let config = config.load().config.clone();
-    tokio::task::spawn_blocking(move || NetworkState {
+    match tokio::task::spawn_blocking(move || NetworkState {
         default_interface: crate::detect_default_interface(),
         local_cidrs: config.local_direct_cidrs(),
     })
     .await
-    .expect("network-state task")
+    {
+        Ok(state) => Some(state),
+        Err(error) => {
+            warn!(%error, "interface watcher: network-state task failed");
+            None
+        }
+    }
 }
 
 async fn update_network_state(
     config: &crate::control::PublishedGenerationHandle,
-    current: &mut NetworkState,
+    current: &mut Option<NetworkState>,
 ) -> bool {
-    let next = read_network_state(config).await;
-    if *current == next {
+    let Some(next) = read_network_state(config).await else {
+        return false;
+    };
+    if current.as_ref() == Some(&next) {
         return false;
     }
-    *current = next;
+    *current = Some(next);
     true
 }
 
@@ -373,6 +518,7 @@ impl Watch {
         }
     }
 
+    #[cfg(test)]
     async fn reconcile_and_notify(&mut self, network_state_changed: bool, verify: bool) {
         self.pending_notification |= network_state_changed;
         // Failures are logged by their episodes; any of them still asks for a refresh.
@@ -395,6 +541,23 @@ impl Watch {
         }
     }
 
+    async fn reconcile_outcome(&mut self, verify: bool) -> TcPolicyInput {
+        match self.reconcile_detailed(verify).await {
+            Ok(summary) => TcPolicyInput::ReconcileOutcome {
+                link_state: summary.link_state,
+                topology_churn: summary.topology_churn,
+                bindings_changed: summary.changed,
+                failed: false,
+            },
+            Err(summary) => TcPolicyInput::ReconcileOutcome {
+                link_state: summary.link_state,
+                topology_churn: summary.topology_churn,
+                bindings_changed: summary.changed,
+                failed: true,
+            },
+        }
+    }
+
     /// A stage failed as a whole: log its episode and keep what is bound.
     fn step_failed(&mut self, step: ReconcileStep, error: anyhow::Error) -> anyhow::Error {
         self.state.step_failed(step, &error);
@@ -405,6 +568,13 @@ impl Watch {
     /// (write lock). Once started it always finishes its commit. `verify`
     /// re-proves retained links against the kernel chain.
     pub(super) async fn reconcile(&mut self, verify: bool) -> anyhow::Result<bool> {
+        match self.reconcile_detailed(verify).await {
+            Ok(summary) => Ok(summary.changed),
+            Err(summary) => Err(summary.error),
+        }
+    }
+
+    async fn reconcile_detailed(&mut self, verify: bool) -> Result<ReconcileOk, ReconcileErr> {
         let (lan, wan) = {
             let config = &self.config.load().config;
             (
@@ -415,8 +585,10 @@ impl Watch {
 
         let mut changed = false;
         let mut last = None;
-        // A device that changed under the apply is retried once; the ticker
-        // handles anything that keeps moving.
+        let mut saw_churn = false;
+        let mut last_link_state = LinkLifecycle::Absent;
+        // A device that changed under the apply is retried once; churn-only
+        // bounded backoff handles anything that keeps moving.
         for round in 0..2 {
             let read = Arc::clone(&self.reconciler.read_topology);
             let (lan, wan) = (lan.clone(), wan.clone());
@@ -428,8 +600,22 @@ impl Watch {
             .await;
             let (topology, plan) = match planned {
                 Ok(Ok(planned)) => planned,
-                Ok(Err(error)) => return Err(self.step_failed(ReconcileStep::Topology, error)),
-                Err(error) => return Err(self.step_failed(ReconcileStep::Join, error.into())),
+                Ok(Err(error)) => {
+                    return Err(ReconcileErr {
+                        error: self.step_failed(ReconcileStep::Topology, error),
+                        link_state: last_link_state,
+                        topology_churn: saw_churn,
+                        changed,
+                    });
+                }
+                Err(error) => {
+                    return Err(ReconcileErr {
+                        error: self.step_failed(ReconcileStep::Join, error.into()),
+                        link_state: last_link_state,
+                        topology_churn: saw_churn,
+                        changed,
+                    });
+                }
             };
 
             // On sight: the device is in the dump, whether or not it binds.
@@ -440,7 +626,12 @@ impl Watch {
                     tokio::task::spawn_blocking(move || interface_state::perform(&owed, &*write))
                         .await
                 {
-                    return Err(self.step_failed(ReconcileStep::Join, error.into()));
+                    return Err(ReconcileErr {
+                        error: self.step_failed(ReconcileStep::Join, error.into()),
+                        link_state: last_link_state,
+                        topology_churn: saw_churn,
+                        changed,
+                    });
                 }
             }
 
@@ -467,7 +658,12 @@ impl Watch {
                         let batch = match prepared {
                             Ok(batch) => batch,
                             Err(error) => {
-                                return Err(self.step_failed(ReconcileStep::Join, error.into()));
+                                return Err(ReconcileErr {
+                                    error: self.step_failed(ReconcileStep::Join, error.into()),
+                                    link_state: last_link_state,
+                                    topology_churn: saw_churn,
+                                    changed,
+                                });
                             }
                         };
                         let mut ebpf = self.ebpf.write().await;
@@ -484,7 +680,14 @@ impl Watch {
             }
             let snapshot = match snapshot {
                 Ok(snapshot) => snapshot,
-                Err(error) => return Err(self.step_failed(ReconcileStep::Snapshot, error)),
+                Err(error) => {
+                    return Err(ReconcileErr {
+                        error: self.step_failed(ReconcileStep::Snapshot, error),
+                        link_state: last_link_state,
+                        topology_churn: saw_churn,
+                        changed,
+                    });
+                }
             };
             let held: Vec<_> = snapshot
                 .owned
@@ -513,13 +716,28 @@ impl Watch {
             .await;
             let (report, plan) = match applied {
                 Ok(applied) => applied,
-                Err(error) => return Err(self.step_failed(ReconcileStep::Join, error.into())),
+                Err(error) => {
+                    return Err(ReconcileErr {
+                        error: self.step_failed(ReconcileStep::Join, error.into()),
+                        link_state: last_link_state,
+                        topology_churn: saw_churn,
+                        changed,
+                    });
+                }
             };
             let ApplyReport {
                 commit,
                 failed,
                 topology_changed,
             } = report;
+            saw_churn = topology_changed;
+            last_link_state = if plan.bindings.is_empty() {
+                LinkLifecycle::Absent
+            } else if topology_changed {
+                LinkLifecycle::Churning
+            } else {
+                LinkLifecycle::Present
+            };
             let touched: Vec<_> = commit
                 .add
                 .iter()
@@ -542,16 +760,31 @@ impl Watch {
                         drop(backend);
                         let closed = tokio::task::spawn_blocking(move || drop(commit)).await;
                         if let Err(join_error) = closed {
-                            return Err(self.step_failed(ReconcileStep::Join, join_error.into()));
+                            return Err(ReconcileErr {
+                                error: self.step_failed(ReconcileStep::Join, join_error.into()),
+                                link_state: last_link_state,
+                                topology_churn: saw_churn,
+                                changed,
+                            });
                         }
-                        return Err(self.step_failed(ReconcileStep::Snapshot, error));
+                        return Err(ReconcileErr {
+                            error: self.step_failed(ReconcileStep::Snapshot, error),
+                            link_state: last_link_state,
+                            topology_churn: saw_churn,
+                            changed,
+                        });
                     }
                 };
                 let closed = tc.commit_interface_bindings(commit);
                 drop(backend);
                 // The last close of a link takes the rtnl lock.
                 if let Err(error) = tokio::task::spawn_blocking(move || drop(closed)).await {
-                    return Err(self.step_failed(ReconcileStep::Join, error.into()));
+                    return Err(ReconcileErr {
+                        error: self.step_failed(ReconcileStep::Join, error.into()),
+                        link_state: last_link_state,
+                        topology_churn: saw_churn,
+                        changed,
+                    });
                 }
             }
             let mut failures: Vec<BindFailure> = failed
@@ -585,18 +818,40 @@ impl Watch {
                 break;
             }
         }
-        let failures = last.expect("the first round always runs");
+        let failures = last.unwrap_or_default();
         self.state.step_recovered();
         match failures.first() {
-            Some(failure) => Err(anyhow::anyhow!(
-                "{} on {}: {}",
-                failure.program,
-                failure.interface,
-                failure.message
-            )),
-            None => Ok(changed),
+            Some(failure) => Err(ReconcileErr {
+                error: anyhow::anyhow!(
+                    "{} on {}: {}",
+                    failure.program,
+                    failure.interface,
+                    failure.message
+                ),
+                link_state: last_link_state,
+                topology_churn: saw_churn,
+                changed,
+            }),
+            None => Ok(ReconcileOk {
+                changed,
+                link_state: last_link_state,
+                topology_churn: saw_churn,
+            }),
         }
     }
+}
+
+struct ReconcileOk {
+    changed: bool,
+    link_state: LinkLifecycle,
+    topology_churn: bool,
+}
+
+struct ReconcileErr {
+    error: anyhow::Error,
+    link_state: LinkLifecycle,
+    topology_churn: bool,
+    changed: bool,
 }
 
 fn missing_programs(held: &BindingSnapshot, plan: &InterfacePlan) -> Vec<interface::TcProgram> {

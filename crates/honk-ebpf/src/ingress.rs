@@ -162,6 +162,8 @@ fn redirect_lan_packet_to_control_plane(
         decision_token,
         incarnation,
         now,
+        0,
+        0,
     )
     .map_err(|_| TC_ACT_SHOT)?;
     if write_track {

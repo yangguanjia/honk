@@ -29,7 +29,7 @@ authors = ["glassyiris <honk@catmint.cc> and honk contributors"]
 honk-config = { path = "crates/honk-config" }
 honk-matcher = { path = "crates/honk-matcher" }
 honk-dns = { path = "crates/honk-dns" }
-honk-ebpf-common = { path = "crates/honk-ebpf-common" }
+honk-ebpf-common = { path = "crates/honk-ebpf-common", default-features = false }
 honk-netstack = { path = "crates/honk-netstack" }
 honk-io = { path = "crates/honk-io" }
 honk-datapath = { path = "crates/honk-datapath" }

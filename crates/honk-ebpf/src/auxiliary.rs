@@ -121,6 +121,8 @@ fn touch_redirect(
     redirect_key: &RedirectTuple,
     snapshot: &AuxiliaryIdentity,
     now: u64,
+    from_wan: u8,
+    skb_ifindex: u32,
 ) -> Result<(), i32> {
     if auxiliary_expired(
         key,
@@ -130,7 +132,8 @@ fn touch_redirect(
     ) {
         return Err(IDENTITY_MISMATCH);
     }
-    if now.saturating_sub(snapshot.last_seen_ns) < AUXILIARY_MAP_REFRESH_INTERVAL_NS {
+    let ifindex_changed = from_wan != 0 && snapshot.ifindex != skb_ifindex;
+    if !ifindex_changed && now.saturating_sub(snapshot.last_seen_ns) < AUXILIARY_MAP_REFRESH_INTERVAL_NS {
         return Ok(());
     }
     let scratch = if key.l4proto == crate::transport::IPPROTO_UDP && key.dst_port != 53 {
@@ -150,11 +153,16 @@ fn touch_redirect(
     let current = unsafe { &mut (*ptr).value };
     let owned = current.incarnation == snapshot.incarnation
         && current.decision_token == snapshot.decision_token;
-    let refreshed =
-        owned && now.saturating_sub(current.last_seen_ns) >= AUXILIARY_MAP_REFRESH_INTERVAL_NS;
+    let live_ifindex_changed = from_wan != 0 && current.ifindex != skb_ifindex;
+    let refreshed = owned
+        && (live_ifindex_changed
+            || now.saturating_sub(current.last_seen_ns) >= AUXILIARY_MAP_REFRESH_INTERVAL_NS);
     let renew_client = refreshed && current.from_wan == 0;
     if refreshed {
         current.last_seen_ns = now;
+        if live_ifindex_changed {
+            current.ifindex = skb_ifindex;
+        }
         if renew_client && let Some(scratch) = scratch {
             unsafe { copy_payload(&raw mut (*scratch).redirect, current) };
         }
@@ -178,6 +186,8 @@ pub fn refresh_redirect(
     token: u32,
     incarnation: u64,
     now: u64,
+    from_wan: u8,
+    skb_ifindex: u32,
 ) -> Result<bool, i32> {
     if tuple_retiring(key) {
         return Err(IDENTITY_MISMATCH);
@@ -191,7 +201,7 @@ pub fn refresh_redirect(
     if snapshot.decision_token != token || snapshot.incarnation != incarnation {
         return Err(IDENTITY_MISMATCH);
     }
-    touch_redirect(key, redirect_key, &snapshot, now)?;
+    touch_redirect(key, redirect_key, &snapshot, now, from_wan, skb_ifindex)?;
     Ok(true)
 }
 
@@ -211,8 +221,9 @@ pub fn reverse_redirect(
         incarnation: snapshot.incarnation,
         last_seen_ns: snapshot.last_seen_ns,
         decision_token: snapshot.decision_token,
+        ifindex: snapshot.ifindex,
     };
-    touch_redirect(key, redirect_key, &identity, now)?;
+    touch_redirect(key, redirect_key, &identity, now, 0, snapshot.ifindex)?;
     Ok(Some(snapshot))
 }
 
@@ -476,11 +487,21 @@ pub fn redirect_needs_publish(
     token: u32,
     incarnation: u64,
     now: u64,
+    from_wan: u8,
+    skb_ifindex: u32,
 ) -> Result<bool, i32> {
     if prep == AuxPrep::Publish {
         return Ok(true);
     }
-    if refresh_redirect(key, redirect_key, token, incarnation, now)? {
+    if refresh_redirect(
+        key,
+        redirect_key,
+        token,
+        incarnation,
+        now,
+        from_wan,
+        skb_ifindex,
+    )? {
         Ok(false)
     } else if prep == AuxPrep::Existing {
         Err(IDENTITY_MISMATCH)
@@ -554,6 +575,7 @@ pub fn prep_redirect_to_control_plane(
 
     let redirect_tuple = RedirectTuple::from_tuples(&tuples.five);
     let now = unsafe { bpf_ktime_get_ns() };
+    let skb_ifindex = unsafe { (*raw_skb(ctx)).ifindex };
     match redirect_needs_publish(
         &tuples.five,
         &redirect_tuple,
@@ -561,6 +583,8 @@ pub fn prep_redirect_to_control_plane(
         decision_token,
         incarnation,
         now,
+        from_wan,
+        skb_ifindex,
     ) {
         Ok(true) => {}
         Ok(false) => return 0,
