@@ -719,6 +719,8 @@ pub(crate) fn create_test_dae0_pair() -> anyhow::Result<(Dae0Guard, Dae0Setup)> 
     Ok((
         Dae0Guard {
             ifindex: setup.ifindex(),
+            persist: false,
+            setup_complete: false,
         },
         setup,
     ))

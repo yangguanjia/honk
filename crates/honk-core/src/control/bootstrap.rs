@@ -158,6 +158,23 @@ impl ControlPlane {
         let initial_routing_plan = Arc::new(Self::compile_routing_plan(&config, &pinned_router)?);
         ebpf.publish_routing_plan(&initial_routing_plan, &[])
             .map_err(|error| anyhow::anyhow!("publish initial routing policy: {error:#}"))?;
+        let target_pnames: Vec<String> = config
+            .routing
+            .rules
+            .iter()
+            .filter(|rule| {
+                rule.outbound.as_str() == "direct"
+                    && !rule.condition.process_name.is_empty()
+                    && rule.condition.domain.is_empty()
+                    && rule.condition.ip.is_empty()
+                    && rule.condition.port.is_empty()
+            })
+            .flat_map(|rule| rule.condition.process_name.iter().cloned())
+            .collect();
+        let bypass_cgroups =
+            crate::ebpf::pname_anchor_core::discover_exclusive_service_cgroups(&target_pnames);
+        ebpf.sync_bypass_anchors(&config.global.bypass_marks, &bypass_cgroups)
+            .map_err(|error| anyhow::anyhow!("sync Wave 3 bypass anchors: {error:#}"))?;
         group_manager.publish_route_health_with_udp(config.global.udp_check_dns.as_deref());
         let snapshot = initial_route_connectivity(&initial_routing_plan, &group_manager);
         publish_group_connectivity(ebpf.as_mut(), &snapshot)?;

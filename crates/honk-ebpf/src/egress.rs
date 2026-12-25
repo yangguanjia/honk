@@ -833,7 +833,14 @@ fn do_tproxy_wan_egress(ctx: &TcContext, link_h_len: u32) -> Verdict {
     let mark = skb_mark(ctx);
     if (param.dae_socket_mark != 0 && mark == param.dae_socket_mark)
         || mark & SKB_MARK_RESERVED_MASK == CLASSIFIED_MARK
+        || (mark != 0 && unsafe { crate::maps::BYPASS_MARKS_MAP.get(&mark) }.is_some())
     {
+        return Err(TC_ACT_OK);
+    }
+    // Wave 3 Layer-2 anchor: bypass exclusive `*.service` cgroup v2 IDs
+    // (catches pre-existing sockets of `pname -> direct(must)` daemons).
+    let cgid = unsafe { aya_ebpf::helpers::bpf_skb_cgroup_id(raw_skb(ctx)) };
+    if cgid != 0 && unsafe { crate::maps::BYPASS_CGROUP_IDS.get(&cgid) }.is_some() {
         return Err(TC_ACT_OK);
     }
     // TCP fence/expiry refusal happens inside conntrack and its post-miss check.

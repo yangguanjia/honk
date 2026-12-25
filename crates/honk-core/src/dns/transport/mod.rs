@@ -14,6 +14,7 @@
 mod body;
 mod budget;
 mod dial;
+pub mod dns_hedge_core;
 mod doh;
 mod doh3;
 mod doh_message;

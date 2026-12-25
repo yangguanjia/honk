@@ -12,6 +12,7 @@
 //! QUIC protocols own their per-node client (and shared connection) here.
 
 mod admission;
+pub mod dial_budget_core;
 pub mod flow_observation;
 mod pooled;
 mod route;
@@ -872,6 +873,9 @@ pub struct OutboundRuntimeRegistry {
     /// source generation's semaphore so one config generation cannot exceed
     /// its configured aggregate dial limit.
     dial_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Priority-partitioned critical dial gate (health probes + remote DNS dials)
+    /// guaranteed never to be starved by bulk relay traffic.
+    critical_dial_semaphore: Arc<tokio::sync::Semaphore>,
     dial_limit: usize,
     /// Process-wide descriptor gate shared by every overlapping generation.
     dial_ceiling_semaphore: Arc<tokio::sync::Semaphore>,
@@ -1059,6 +1063,7 @@ impl OutboundRuntimeRegistry {
             None,
         )?;
         fork.dial_semaphore = Arc::clone(&self.dial_semaphore);
+        fork.critical_dial_semaphore = Arc::clone(&self.critical_dial_semaphore);
         Ok(fork)
     }
 
@@ -1224,16 +1229,22 @@ impl OutboundRuntimeRegistry {
             );
             map.insert(node.id, runtime);
         }
+        let effective_dial_limit = max_concurrent_dials.max(1).min(dial_ceiling_limit);
+        let bulk_dial_cap = (dial_budget_core::bulk_dial_capacity(
+            effective_dial_limit.min(u32::MAX as usize) as u32,
+        ) as usize)
+            .max(1);
         Ok((
             Self {
                 generation: NEXT_RUNTIME_GENERATION.fetch_add(1, Ordering::Relaxed),
                 nodes: map,
                 terminal: AtomicBool::new(false),
                 moved_out: parking_lot::Mutex::new(HashSet::new()),
-                dial_semaphore: Arc::new(tokio::sync::Semaphore::new(
-                    max_concurrent_dials.max(1).min(dial_ceiling_limit),
+                dial_semaphore: Arc::new(tokio::sync::Semaphore::new(bulk_dial_cap)),
+                critical_dial_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                    effective_dial_limit,
                 )),
-                dial_limit: max_concurrent_dials.max(1).min(dial_ceiling_limit),
+                dial_limit: effective_dial_limit,
                 dial_ceiling_semaphore,
                 dial_ceiling_limit,
                 own_node_tasks: own_tasks,

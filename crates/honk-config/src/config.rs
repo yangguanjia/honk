@@ -204,6 +204,11 @@ global_config! {
     /// for nested/high-loss outer tunnels (default: false = 100% upstream beta.8).
     #[serde(default)]
     pub high_tolerance: bool,
+    /// Optional socket marks (e.g. `0x100cf` for Cloudflare WARP) bypassed at
+    /// O(1) directly in TC WAN egress via `BYPASS_MARKS_MAP` (hot-reloadable,
+    /// preserves 44B `DaeParam` ABI).
+    #[serde(default)]
+    pub bypass_marks: Vec<u32>,
     /// Relay idle timeout: if no data flows in either direction for this
     /// many seconds, the relay is terminated. 0 disables the timeout.
     #[serde(default = "default_relay_idle_timeout_secs")]
@@ -505,6 +510,7 @@ impl Default for GlobalConfig {
             connect_timeout_ms: default_connect_timeout_ms(),
             dns_resolve_timeout_ms: default_dns_resolve_timeout_ms(),
             high_tolerance: false,
+            bypass_marks: Vec::new(),
             relay_idle_timeout_secs: default_relay_idle_timeout_secs(),
             preconnect_node_count: default_preconnect_node_count(),
             udp_warm_node_count: default_udp_warm_node_count(),

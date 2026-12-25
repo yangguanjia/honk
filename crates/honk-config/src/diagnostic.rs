@@ -221,6 +221,7 @@ pub(crate) fn project_legacy(d: ConfigDiagnostic, source: SourceRef) -> Detailed
         "global.tproxy_port",
         "global.tproxy_port_protect",
         "global.high_tolerance",
+        "global.bypass_marks",
         "global.pprof_port",
         "global.so_mark_from_dae",
         "global.disable_waiting_network",

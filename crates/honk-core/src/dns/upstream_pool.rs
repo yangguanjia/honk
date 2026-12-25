@@ -399,6 +399,7 @@ pub struct UpstreamPool {
     traffic_router_snapshot: parking_lot::RwLock<Option<Arc<Router>>>,
     dns_query_timeout: Duration,
     dns_dial_timeout: Duration,
+    high_tolerance: bool,
     socket_budget: crate::dns::transport::DnsSocketBudget,
     retiring_transports: Arc<parking_lot::Mutex<RetiredTransports>>,
     active_transport_tasks: Arc<AtomicUsize>,
@@ -477,6 +478,7 @@ impl UpstreamPool {
             traffic_router_snapshot: parking_lot::RwLock::new(None),
             dns_query_timeout: Duration::from_secs(3),
             dns_dial_timeout: Duration::from_secs(10),
+            high_tolerance: false,
             socket_budget: crate::dns::transport::DnsSocketBudget::default(),
             retiring_transports,
             active_transport_tasks: Arc::new(AtomicUsize::new(0)),
@@ -523,6 +525,7 @@ impl UpstreamPool {
     }
 
     pub fn with_high_tolerance(mut self, enabled: bool) -> Self {
+        self.high_tolerance = enabled;
         if enabled {
             use honk_outbound::alive::health_core;
             self.dns_query_timeout = self

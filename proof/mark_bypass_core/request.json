@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../crates/honk-core/src/ebpf",
+    "crate_root": "mark_bypass_core.rs",
+    "crate_name": "mark_bypass_core",
+    "source_files": ["mark_bypass_core.rs"]
+  },
+  "scope": {
+    "kind": "selected_unit",
+    "roots": ["should_bypass_mark"]
+  },
+  "proof": {
+    "source_root": ".",
+    "sources": [
+      { "module": "Spec", "path": "Spec.lean", "role": "specification" },
+      { "module": "Proof", "path": "Proof.lean", "role": "proof" }
+    ]
+  }
+}

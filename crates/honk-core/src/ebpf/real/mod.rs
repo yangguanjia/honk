@@ -607,6 +607,41 @@ impl PolicyBackend for RealEbpfBackend {
         self.array_set("DATAPATH_FLAGS_MAP", 0, &flags)
     }
 
+    fn sync_bypass_anchors(
+        &mut self,
+        bypass_marks: &[u32],
+        bypass_cgroup_ids: &[u64],
+    ) -> anyhow::Result<()> {
+        if let Ok(mut marks_map) = self.hash_map_mut::<u32, u8>("BYPASS_MARKS_MAP") {
+            let existing: Vec<u32> = marks_map.keys().filter_map(Result::ok).collect();
+            for key in existing {
+                let _ = marks_map.remove(&key);
+            }
+            for &mark in bypass_marks.iter().take(32) {
+                if super::mark_bypass_core::should_bypass_mark(mark, mark, u32::MAX) {
+                    let _ = marks_map.insert(&mark, &1u8, 0);
+                }
+            }
+        }
+        if let Ok(mut cg_map) = self.hash_map_mut::<u64, u8>("BYPASS_CGROUP_IDS") {
+            let existing: Vec<u64> = cg_map.keys().filter_map(Result::ok).collect();
+            for key in existing {
+                let _ = cg_map.remove(&key);
+            }
+            for &cgid in bypass_cgroup_ids.iter().take(64) {
+                if cgid != 0 {
+                    let _ = cg_map.insert(&cgid, &1u8, 0);
+                }
+            }
+        }
+        tracing::info!(
+            marks = bypass_marks.len().min(32),
+            cgroups = bypass_cgroup_ids.len().min(64),
+            "Synchronized Wave 3 bypass_marks and exclusive *.service cgroup anchors"
+        );
+        Ok(())
+    }
+
     fn quiesce_udp_staging_if_supported(&mut self) -> anyhow::Result<bool> {
         self.quiesce_udp_staging().map(|()| true)
     }

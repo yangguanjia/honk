@@ -240,7 +240,10 @@ impl UpstreamPool {
             )
             .await;
             let candidate = match candidate {
-                Ok(candidate) => candidate,
+                Ok(candidate) => {
+                    candidate.set_high_tolerance(self.high_tolerance);
+                    candidate
+                }
                 Err(error) if honk_outbound::util::socket_protection_terminal(error.as_ref()) => {
                     return Err(error);
                 }

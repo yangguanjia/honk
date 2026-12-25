@@ -62,6 +62,17 @@ pub fn datapath_ready() -> bool {
 #[btf_map]
 pub static DATAPATH_FLAGS_MAP: Array<u32, 1, 0> = Array::new();
 
+/// Wave 3 Layer-2 anchor: exclusive systemd `*.service` cgroup v2 inode IDs
+/// enrolled by userspace for `pname(...) -> direct(must)` processes (catches
+/// pre-existing daemon sockets created before `honk-core` started).
+#[btf_map]
+pub static BYPASS_CGROUP_IDS: HashMap<u64, u8, 64> = HashMap::new();
+
+/// Wave 3 Layer-3 anchor: hot-reloadable socket marks (`global { bypass_marks }`,
+/// e.g. Cloudflare WARP `0x100cf`) bypassed at O(1) without modifying 44B `DaeParam`.
+#[btf_map]
+pub static BYPASS_MARKS_MAP: HashMap<u32, u8, 32> = HashMap::new();
+
 /// Route-time offload policy is cached per flow; UDP staging paths re-read
 /// only the enabled/readiness fence before publishing an exact pending mark.
 #[inline(always)]

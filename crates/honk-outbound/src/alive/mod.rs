@@ -4,6 +4,7 @@ pub mod collection;
 mod health;
 pub mod health_core;
 pub mod latencies;
+pub mod observability_core;
 mod observations;
 mod probe;
 pub(crate) mod route_health;

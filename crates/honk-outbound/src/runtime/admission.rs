@@ -60,12 +60,25 @@ impl DialAdmission {
         }
     }
 
+    fn for_registry_critical(registry: &OutboundRuntimeRegistry) -> Self {
+        Self {
+            generation: Arc::clone(&registry.critical_dial_semaphore),
+            process: Arc::clone(&registry.dial_ceiling_semaphore),
+            endpoints: PinnedServers::default(),
+        }
+    }
+
     fn standalone() -> Self {
         STANDALONE_DIAL_ADMISSION.clone()
     }
 
     fn matches_registry(&self, registry: &OutboundRuntimeRegistry) -> bool {
         Arc::ptr_eq(&self.generation, &registry.dial_semaphore)
+            && Arc::ptr_eq(&self.process, &registry.dial_ceiling_semaphore)
+    }
+
+    fn matches_registry_critical(&self, registry: &OutboundRuntimeRegistry) -> bool {
+        Arc::ptr_eq(&self.generation, &registry.critical_dial_semaphore)
             && Arc::ptr_eq(&self.process, &registry.dial_ceiling_semaphore)
     }
 
@@ -426,6 +439,27 @@ impl OutboundRuntimeRegistry {
             .scope(DialScope::new(admission, None), future)
             .await
     }
+    /// Bind critical control-plane attempts (health probes, remote DNS dials)
+    /// to this generation's priority-partitioned critical dial gate so bulk
+    /// relay traffic cannot starve them under high packet loss.
+    pub async fn scope_critical_dials<F>(&self, future: F) -> F::Output
+    where
+        F: Future,
+    {
+        if DIAL_SCOPE
+            .try_with(|scope| scope.admission.matches_registry_critical(self))
+            .unwrap_or(false)
+        {
+            return future.await;
+        }
+        DIAL_SCOPE
+            .scope(
+                DialScope::new(DialAdmission::for_registry_critical(self), None),
+                future,
+            )
+            .await
+    }
+
     /// Bind physical attempts made by `future` to this generation's gates.
     /// Nested dispatch through the same registry keeps the existing scope.
     pub async fn scope_dials<F>(&self, future: F) -> F::Output

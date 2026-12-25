@@ -67,6 +67,7 @@ pub(super) const GLOBAL_KEYS: &[&str] = &[
     "tproxy_port",
     "tproxy_port_protect",
     "high_tolerance",
+    "bypass_marks",
     "pprof_port",
     "so_mark_from_dae",
     "log_level",
@@ -301,6 +302,35 @@ pub(super) fn parse_global_section(
             "global.high_tolerance",
             diagnostics,
         );
+    }
+    if let Some(text) = settings.get("bypass_marks") {
+        let mut marks = Vec::new();
+        for token in text.unquote().raw().split([',', ' ', '\t']) {
+            let trimmed = token.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let parsed = if let Some(hex) = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+            {
+                u32::from_str_radix(hex, 16)
+            } else {
+                trimmed.parse::<u32>()
+            };
+            match parsed {
+                Ok(v) if v != 0 => marks.push(v),
+                _ => {
+                    scalar_warning(
+                        *text,
+                        diagnostics,
+                        "global.bypass_marks",
+                        "honk could not parse this bypass mark as a non-zero u32 (decimal or 0x hex); ignoring entry",
+                    );
+                }
+            }
+        }
+        cfg.bypass_marks = marks;
     }
     if let Some(text) = settings.get("pprof_port") {
         let value = text.unquote().raw();

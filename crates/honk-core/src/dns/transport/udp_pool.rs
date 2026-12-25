@@ -7,7 +7,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -135,6 +135,7 @@ pub struct UdpPool {
     state: Mutex<State>,
     receive_task: TokioMutex<Option<OwnedTask>>,
     timeout: Duration,
+    high_tolerance: AtomicBool,
 }
 
 struct PendingGuard<'a> {
@@ -271,6 +272,7 @@ impl UdpPool {
             state: Mutex::new(State::new()),
             receive_task: TokioMutex::new(None),
             timeout,
+            high_tolerance: AtomicBool::new(false),
         });
         let receive_task = OwnedTask::spawn(
             Self::receive_loop(Arc::downgrade(&pool), socket, budget),
@@ -284,6 +286,10 @@ impl UdpPool {
     pub(crate) fn is_stopped(&self) -> bool {
         let state = self.state.lock();
         state.closed || state.stopped.is_some()
+    }
+
+    pub(crate) fn set_high_tolerance(&self, enabled: bool) {
+        self.high_tolerance.store(enabled, Ordering::Relaxed);
     }
 
     pub(crate) fn reusable_pending(&self) -> Option<usize> {
@@ -388,30 +394,61 @@ impl UdpPool {
         };
         let mut wire = query.to_vec();
         wire[..2].copy_from_slice(&id.to_be_bytes());
+        let ht = self.high_tolerance.load(Ordering::Relaxed);
+        let max_attempts = super::dns_hedge_core::dns_hedge_max_attempts(ht);
+        let mut receiver = receiver;
         tokio::time::timeout(self.timeout, async {
-            let send = self.socket.send(&wire);
-            #[cfg(test)]
-            let send = async {
-                let injected = self.state.lock().send_error.take();
-                match injected {
-                    Some(error) => Err(error),
-                    None => send.await,
+            for attempt in 0..max_attempts {
+                if attempt > 0 {
+                    let delay_ms = super::dns_hedge_core::dns_hedge_delay_ms(ht, attempt);
+                    if delay_ms > 0 {
+                        tokio::select! {
+                            biased;
+                            reply = &mut receiver => {
+                                let reply = Self::received_reply(reply)?;
+                                if let Some(meter) = reporter {
+                                    meter.rx(reply.len() as u64);
+                                }
+                                return Ok(reply);
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {
+                                tracing::debug!(
+                                    attempt,
+                                    delay_ms,
+                                    "UDP DNS high_tolerance staggered hedge triggered"
+                                );
+                            }
+                        }
+                    }
                 }
-            };
-            if let Err(error) = send.await {
-                // A connected socket can retain a removed source address. A send error
-                // can also be delayed ICMP, so don't fail unrelated pending queries.
-                if send_retires_socket(&error)
-                    && let Some(code) = error.raw_os_error()
-                {
-                    self.state.lock().retiring.get_or_insert(code);
+                let send = self.socket.send(&wire);
+                #[cfg(test)]
+                let send = async {
+                    let injected = self.state.lock().send_error.take();
+                    match injected {
+                        Some(error) => Err(error),
+                        None => send.await,
+                    }
+                };
+                if let Err(error) = send.await {
+                    // A connected socket can retain a removed source address. A send error
+                    // can also be delayed ICMP, so don't fail unrelated pending queries.
+                    if send_retires_socket(&error)
+                        && let Some(code) = error.raw_os_error()
+                    {
+                        self.state.lock().retiring.get_or_insert(code);
+                    }
+                    return Err(error.into());
                 }
-                return Err(error.into());
-            }
-            submitted.record();
-            if let Some(reporter) = reporter {
-                reporter.setup_succeeded();
-                reporter.tx(query.len() as u64);
+                if attempt == 0 {
+                    submitted.record();
+                    if let Some(reporter) = reporter {
+                        reporter.setup_succeeded();
+                        reporter.tx(query.len() as u64);
+                    }
+                } else if let Some(reporter) = reporter {
+                    reporter.tx(query.len() as u64);
+                }
             }
             let reply = Self::received_reply(receiver.await)?;
             if let Some(meter) = reporter {

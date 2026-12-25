@@ -127,12 +127,13 @@ impl DohClient {
         reporter: Option<&super::AttemptFeedback>,
         routed: bool,
     ) -> anyhow::Result<Vec<u8>> {
+        let started = std::time::Instant::now();
         let (session, mut sender) = self.get_sender(routed).await?;
         if let Some(reporter) = reporter {
             reporter.setup_succeeded();
         }
 
-        tokio::time::timeout(self.dial.query_timeout, async {
+        let res = tokio::time::timeout(self.dial.query_timeout, async {
             let mut wire = raw_query.to_vec();
             let orig_id = force_dns_id_zero(&mut wire);
 
@@ -188,7 +189,46 @@ impl DohClient {
                 self.dial.query_timeout
             ))
         })
-        .map_err(|error| SessionFailure::new(session, error).into())
+        .map_err(|error| SessionFailure::new(session, error).into());
+        let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let ht = self.dial.query_timeout > Duration::from_secs(3);
+        match &res {
+            Ok(_) if elapsed_ms > 3_000 => {
+                if honk_outbound::alive::observability_core::should_emit_ht_log(
+                    ht,
+                    honk_outbound::alive::observability_core::LOG_LEVEL_WARN,
+                    honk_outbound::alive::observability_core::LOG_LEVEL_TRACE,
+                    false,
+                    elapsed_ms,
+                    3_000,
+                ) {
+                    tracing::warn!(
+                        elapsed_ms,
+                        endpoint = ?self.dial.endpoint,
+                        "DoH query recovered slowly under high_tolerance (>3000ms)"
+                    );
+                }
+            }
+            Err(error) => {
+                if honk_outbound::alive::observability_core::should_emit_ht_log(
+                    ht,
+                    honk_outbound::alive::observability_core::LOG_LEVEL_ERROR,
+                    honk_outbound::alive::observability_core::LOG_LEVEL_TRACE,
+                    true,
+                    elapsed_ms,
+                    0,
+                ) {
+                    tracing::error!(
+                        elapsed_ms,
+                        endpoint = ?self.dial.endpoint,
+                        error = %error,
+                        "DoH exchange failed after high_tolerance budget"
+                    );
+                }
+            }
+            Ok(_) => {}
+        }
+        res
     }
 
     /// A sender on a live session. The connection driver can stop between

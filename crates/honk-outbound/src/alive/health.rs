@@ -388,6 +388,20 @@ impl AliveDialerSet {
                 if next_failures != e.traffic_failures {
                     e.traffic_failures = next_failures;
                     e.last_failure_at = Some(now);
+                } else if super::observability_core::should_emit_ht_log(
+                    ht,
+                    super::observability_core::LOG_LEVEL_TRACE,
+                    super::observability_core::LOG_LEVEL_TRACE,
+                    false,
+                    elapsed_ms,
+                    1_000,
+                ) {
+                    tracing::trace!(
+                        %node_id,
+                        elapsed_ms,
+                        traffic_failures = e.traffic_failures,
+                        "high_tolerance 5s debounce absorbed burst traffic failure"
+                    );
                 }
                 if health_core::should_mark_dead(e.traffic_failures, threshold) {
                     e.alive = false;
@@ -402,12 +416,44 @@ impl AliveDialerSet {
                 e.cooldown_until = now + self.effective_probe_backoff(e.consecutive_failures);
                 if health_core::should_stop_probing(ht, e.consecutive_failures) {
                     e.stopped = true;
+                } else if e.consecutive_failures >= 10
+                    && super::observability_core::should_emit_ht_log(
+                        ht,
+                        super::observability_core::LOG_LEVEL_WARN,
+                        super::observability_core::LOG_LEVEL_TRACE,
+                        false,
+                        elapsed_ms,
+                        5_000,
+                    )
+                {
+                    tracing::warn!(
+                        %node_id,
+                        consecutive_failures = e.consecutive_failures,
+                        "high_tolerance suppressed permanent probe stop; continuing bounded probing"
+                    );
                 }
                 if health_core::should_mark_dead(e.consecutive_failures, threshold) {
                     e.alive = false;
                 }
             }
             let changed = was && !e.alive;
+            if changed
+                && super::observability_core::should_emit_ht_log(
+                    ht,
+                    super::observability_core::LOG_LEVEL_ERROR,
+                    super::observability_core::LOG_LEVEL_TRACE,
+                    true,
+                    elapsed_ms,
+                    0,
+                )
+            {
+                tracing::error!(
+                    %node_id,
+                    consecutive_failures = e.consecutive_failures,
+                    traffic_failures = e.traffic_failures,
+                    "node marked unavailable under high_tolerance (probing continues)"
+                );
+            }
             if changed || force {
                 e.route_down_at = routed_event.unwrap_or(0);
             }

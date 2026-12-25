@@ -9,7 +9,9 @@ pub(crate) mod host_bank;
 pub(crate) mod interface;
 pub mod map_snapshot;
 pub mod maps;
+pub mod mark_bypass_core;
 pub mod mock;
+pub mod pname_anchor_core;
 mod policy_state;
 pub mod probe;
 mod retirement;
@@ -610,6 +612,16 @@ pub trait PolicyBackend: DomainProjectionSink {
 
     /// Publish the composed mode/admission flags supported by this backend.
     fn set_datapath_flags(&mut self, flags: u32) -> anyhow::Result<()>;
+
+    /// Wave 3: Synchronize hot-reloadable `BYPASS_MARKS_MAP` (`global { bypass_marks }`)
+    /// and exclusive `*.service` `BYPASS_CGROUP_IDS` without modifying 44B `DaeParam`.
+    fn sync_bypass_anchors(
+        &mut self,
+        _bypass_marks: &[u32],
+        _bypass_cgroup_ids: &[u64],
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
 
     /// Read the current flags for seeding a packet-owned gateway map.
     fn mode_flags(&self) -> std::io::Result<u32> {

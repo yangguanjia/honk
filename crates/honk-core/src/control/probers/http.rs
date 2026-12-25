@@ -131,7 +131,7 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
             };
             let family = target_family(addr);
             let warm = cancel
-                .run(runtime.scope_tasks(generation.scope_dials(
+                .run(runtime.scope_tasks(generation.scope_critical_dials(
                     honk_outbound::urltest::warm_http_probe(
                         &runtime,
                         entry.has_warmable().then_some(entry),
@@ -170,7 +170,7 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
             let mut qualified = None;
             let opened = std::time::Instant::now();
             let result = cancel
-                .run(runtime.scope_tasks(generation.scope_dials(
+                .run(runtime.scope_tasks(generation.scope_critical_dials(
                     honk_outbound::urltest::measure_http_probe(
                         &runtime,
                         entry,
