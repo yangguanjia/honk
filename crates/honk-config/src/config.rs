@@ -200,6 +200,10 @@ global_config! {
     /// (used when resolving target domains for non-domain-capable proxies).
     #[serde(default = "default_dns_resolve_timeout_ms")]
     pub dns_resolve_timeout_ms: u64,
+    /// Enable mathematically derived high-tolerance & rapid self-healing mode
+    /// for nested/high-loss outer tunnels (default: false = 100% upstream beta.8).
+    #[serde(default)]
+    pub high_tolerance: bool,
     /// Relay idle timeout: if no data flows in either direction for this
     /// many seconds, the relay is terminated. 0 disables the timeout.
     #[serde(default = "default_relay_idle_timeout_secs")]
@@ -433,7 +437,7 @@ fn default_connect_timeout_ms() -> u64 {
     3000
 }
 fn default_dns_resolve_timeout_ms() -> u64 {
-    5000
+    2000
 }
 fn default_relay_idle_timeout_secs() -> u64 {
     300
@@ -500,6 +504,7 @@ impl Default for GlobalConfig {
             udphop_interval_secs: default_udphop_interval_secs(),
             connect_timeout_ms: default_connect_timeout_ms(),
             dns_resolve_timeout_ms: default_dns_resolve_timeout_ms(),
+            high_tolerance: false,
             relay_idle_timeout_secs: default_relay_idle_timeout_secs(),
             preconnect_node_count: default_preconnect_node_count(),
             udp_warm_node_count: default_udp_warm_node_count(),

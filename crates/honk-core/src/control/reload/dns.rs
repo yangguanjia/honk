@@ -31,6 +31,7 @@ impl ControlPlane {
                 std::time::Duration::from_millis(config.global.dns_resolve_timeout_ms),
                 std::time::Duration::from_millis(config.global.connect_timeout_ms),
             )
+            .with_high_tolerance(config.global.high_tolerance)
             .with_group_manager_snapshot(groups)
             .with_traffic_router_snapshot(router),
         );

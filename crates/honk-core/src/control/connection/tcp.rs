@@ -708,8 +708,15 @@ impl ControlPlaneHandle {
                 } else {
                     observation.is_recording().then_some(published.generation)
                 });
-                let connect_timeout =
-                    Duration::from_millis(published.config.global.connect_timeout_ms);
+                let connect_timeout = Duration::from_millis(
+                    if published.config.global.high_tolerance {
+                        published.config.global.connect_timeout_ms.max(
+                            honk_outbound::alive::health_core::connect_timeout_ms(true),
+                        )
+                    } else {
+                        published.config.global.connect_timeout_ms
+                    },
+                );
                 let overall_dial_timeout = overall_dial_timeout(connect_timeout);
                 let domain = dial_domain(
                     dial_mode,

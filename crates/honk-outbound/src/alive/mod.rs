@@ -2,6 +2,7 @@
 
 pub mod collection;
 mod health;
+pub mod health_core;
 pub mod latencies;
 mod observations;
 mod probe;
@@ -30,7 +31,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 pub use store::{HealthSignal, HealthStore};
 use store::{NodeStates, UrlProbeState, fresh_states};
@@ -65,7 +66,7 @@ pub const ALIVE_STATES_PER_NODE: usize = ProbeDomain::count() * IpVersion::count
 
 const MAX_PROBE_BACKOFF_FAILURES: u32 = 10;
 /// Consecutive probe successes required to revive a dead node (prevents transient SYN flaps).
-const RECOVERY_SUCCESSES_NEEDED: u32 = 1;
+const RECOVERY_SUCCESSES_NEEDED: u32 = 2;
 /// Startup grace window during which non-forced failures do not count toward node death.
 pub(crate) const GRACE_PERIOD: Duration = Duration::from_secs(60);
 const EMERGENCY_PROBE_COOLDOWN: Duration = Duration::from_secs(2);
@@ -160,6 +161,7 @@ pub trait UdpProber: Send + Sync {
 pub type UdpProberRef = Arc<dyn UdpProber>;
 
 /// Probe death threshold: 3 failures (ranking demotion covers the fast path).
+#[cfg(test)]
 const fn probe_failure_threshold(_domain: ProbeDomain) -> u32 {
     3
 }
@@ -228,6 +230,7 @@ pub struct AliveDialerSet {
     routed_udp_connectivity_callback: RwLock<Option<Arc<RoutedUdpConnectivityCallback>>>,
     base_cooldown: Duration,
     max_cooldown: Duration,
+    high_tolerance: AtomicBool,
     /// Bounded node-deduplicated emergency probe queue; value records custom-URL coalescing.
     trigger_tx: tokio::sync::mpsc::Sender<Uuid>,
     trigger_rx: Mutex<Option<tokio::sync::mpsc::Receiver<Uuid>>>,
@@ -284,6 +287,24 @@ impl AliveDialerSet {
         Self::with_probe_concurrency(crate::urltest::URLTEST_MAX_CONCURRENT)
     }
 
+    /// Enable or disable mathematically derived high-tolerance & rapid self-healing mode.
+    pub fn set_high_tolerance(&self, enabled: bool) {
+        self.high_tolerance.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Whether high-tolerance mode is currently active.
+    pub fn high_tolerance(&self) -> bool {
+        self.high_tolerance.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn effective_probe_backoff(&self, consecutive_failures: u32) -> Duration {
+        if self.high_tolerance() {
+            Duration::from_secs(health_core::probe_cooldown_secs(true, consecutive_failures))
+        } else {
+            probe_backoff(self.base_cooldown, self.max_cooldown, consecutive_failures)
+        }
+    }
+
     pub(crate) fn with_probe_concurrency(concurrency: usize) -> Self {
         let io_limit = concurrency.max(1);
         const TRIGGER_QUEUE_CAPACITY: usize = 256;
@@ -304,7 +325,8 @@ impl AliveDialerSet {
             routed_udp_connectivity_callback: RwLock::default(),
             resolver: RwLock::new(None),
             base_cooldown: Duration::from_secs(5),
-            max_cooldown: Duration::from_secs(10),
+            max_cooldown: Duration::from_secs(300),
+            high_tolerance: AtomicBool::new(false),
             trigger_tx: tx,
             trigger_rx: Mutex::new(Some(rx)),
             trigger_pending: Mutex::new(HashMap::new()),

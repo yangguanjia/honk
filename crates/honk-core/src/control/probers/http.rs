@@ -5,6 +5,16 @@ use honk_outbound::proxy::DialRef;
 use honk_outbound::runtime::OutboundRuntimeRegistry;
 use tokio::time::Instant as Deadline;
 
+fn effective_connect_timeout(global: &honk_config::config::GlobalConfig) -> Duration {
+    Duration::from_millis(if global.high_tolerance {
+        global
+            .connect_timeout_ms
+            .max(honk_outbound::alive::health_core::connect_timeout_ms(true))
+    } else {
+        global.connect_timeout_ms
+    })
+}
+
 /// Adapts health configuration, generation ownership, and Score feedback
 /// to the shared outbound HTTP measurement.
 pub(in crate::control) struct ProxyHttpProber {
@@ -82,7 +92,7 @@ impl honk_outbound::alive::HttpProber for ProxyHttpProber {
                 ))
                 .into();
             };
-            let connect_timeout = Duration::from_millis(config.global.connect_timeout_ms);
+            let connect_timeout = effective_connect_timeout(&config.global);
             let request = match honk_outbound::urltest::health_http_probe_request(
                 &check_url,
                 &check_method,
@@ -260,7 +270,7 @@ impl RouteHttpProber for ProxyHttpProber {
         ) else {
             return Ok(None);
         };
-        let connect_timeout = Duration::from_millis(config.global.connect_timeout_ms);
+        let connect_timeout = effective_connect_timeout(&config.global);
         if Deadline::now() >= deadline || !self.route_probe_is_current(ticket, &generation) {
             return Ok(None);
         }
@@ -331,7 +341,7 @@ impl RouteHttpProber for ProxyHttpProber {
         if !ticket.is_current_for(&current.group_manager) || generation.is_shutdown() {
             return Ok(());
         }
-        let connect_timeout = Duration::from_millis(current.config.global.connect_timeout_ms);
+        let connect_timeout = effective_connect_timeout(&current.config.global);
         let current = || {
             !cancel.is_cancelled()
                 && Deadline::now() < deadline

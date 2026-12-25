@@ -140,6 +140,7 @@ impl ControlPlane {
         // Configure HTTP-based health checks from config (Go: TcpCheckOption).
         {
             let c = self.published.load().config.clone();
+            alive_set.set_high_tolerance(c.global.high_tolerance);
             let check_url = c.global.tcp_check_url.first().cloned().unwrap_or_default();
             let check_method = if c.global.tcp_check_http_method.is_empty() {
                 "HEAD".to_string()

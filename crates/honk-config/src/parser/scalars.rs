@@ -66,6 +66,7 @@ pub(super) fn scalar_error(
 pub(super) const GLOBAL_KEYS: &[&str] = &[
     "tproxy_port",
     "tproxy_port_protect",
+    "high_tolerance",
     "pprof_port",
     "so_mark_from_dae",
     "log_level",
@@ -290,6 +291,14 @@ pub(super) fn parse_global_section(
             &settings,
             "tproxy_port_protect",
             "global.tproxy_port_protect",
+            diagnostics,
+        );
+    }
+    if settings.contains_key("high_tolerance") {
+        cfg.high_tolerance = bool_value(
+            &settings,
+            "high_tolerance",
+            "global.high_tolerance",
             diagnostics,
         );
     }

@@ -71,6 +71,8 @@ pub(super) struct PerProtocolState {
     pub(super) consecutive_failures: u32,
     pub(super) consecutive_successes: u32,
     pub(super) traffic_failures: u32,
+    /// Timestamp of the last counted failure for high-tolerance debounce windowing.
+    pub(super) last_failure_at: Option<Instant>,
     /// Confirmed TCP traffic down edge from the routed outcome owner; zero otherwise.
     pub(super) route_down_at: u64,
     pub(super) traffic_episodes: EpisodeFence,
@@ -88,6 +90,7 @@ impl PerProtocolState {
         self.consecutive_failures = 0;
         self.consecutive_successes = 0;
         self.traffic_failures = 0;
+        self.last_failure_at = None;
         self.route_down_at = 0;
         self.stopped = false;
         self.cooldown_until = Instant::now();
@@ -107,6 +110,7 @@ impl PerProtocolState {
             consecutive_failures: 0,
             consecutive_successes: 0,
             traffic_failures: 0,
+            last_failure_at: None,
             route_down_at: 0,
             traffic_episodes: EpisodeFence::default(),
             cooldown_until: Instant::now(),

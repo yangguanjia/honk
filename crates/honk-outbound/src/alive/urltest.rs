@@ -1,8 +1,9 @@
 use super::collection::DialerCollection;
+#[cfg(test)]
+use super::RECOVERY_SUCCESSES_NEEDED;
 use super::{
-    AliveDialerSet, DEFAULT_GROUP_IDLE_TIMEOUT, IpVersion, ProbeDomain, RECOVERY_SUCCESSES_NEEDED,
-    UrlMemberResolver, UrlProbeMember, UrlProbeState, alive_index, probe_backoff,
-    probe_failure_threshold,
+    AliveDialerSet, DEFAULT_GROUP_IDLE_TIMEOUT, IpVersion, ProbeDomain, UrlMemberResolver,
+    UrlProbeMember, UrlProbeState, alive_index,
 };
 use honk_config::config::{BLOCK_NODE_ID, DIRECT_NODE_ID};
 use std::collections::{HashMap, HashSet};
@@ -399,6 +400,7 @@ impl AliveDialerSet {
     /// under a previous non-builtin leaf must still recover once the member
     /// resolves to a builtin, or the tag stays filtered forever.
     pub(crate) fn mark_url_probe_succeeded(&self, node_id: &str, url: &str) {
+        let ht = self.high_tolerance();
         let key = (node_id.to_string(), url.to_string());
         let mut states = self.store.url_states.write();
         let e = states.entry(key).or_insert_with(UrlProbeState::new);
@@ -409,7 +411,7 @@ impl AliveDialerSet {
         } else {
             e.consecutive_successes += 1;
             e.consecutive_failures = 0;
-            if e.consecutive_successes >= RECOVERY_SUCCESSES_NEEDED {
+            if super::health_core::should_revive(ht, e.consecutive_successes) {
                 e.alive = true;
                 e.consecutive_successes = 0;
                 e.cooldown_until = Instant::now();
@@ -419,22 +421,23 @@ impl AliveDialerSet {
         }
     }
 
-    /// Record a failed custom-URL probe: TCP-probe parity — three
-    /// consecutive failures kill the node for this URL; backoff 5s→300s
-    /// with no permanent stop.
+    /// Record a failed custom-URL probe: TCP-probe parity — consecutive
+    /// failures kill the node for this URL; backoff with no permanent stop.
     pub(crate) fn record_url_probe_failure(&self, node_id: &str, url: &str) {
+        let ht = self.high_tolerance();
         let key = (node_id.to_string(), url.to_string());
         let mut states = self.store.url_states.write();
         let e = states.entry(key).or_insert_with(UrlProbeState::new);
         e.consecutive_successes = 0;
         e.consecutive_failures += 1;
-        let backoff = probe_backoff(
-            self.base_cooldown,
-            self.max_cooldown,
-            e.consecutive_failures,
-        );
+        let backoff = self.effective_probe_backoff(e.consecutive_failures);
         e.cooldown_until = Instant::now() + backoff;
-        if e.alive && e.consecutive_failures >= probe_failure_threshold(ProbeDomain::Tcp) {
+        if e.alive
+            && super::health_core::should_mark_dead(
+                e.consecutive_failures,
+                super::health_core::probe_failure_threshold_for(ht),
+            )
+        {
             e.alive = false;
             drop(states);
             self.health_changed.notify_waiters();

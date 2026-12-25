@@ -522,6 +522,19 @@ impl UpstreamPool {
         self
     }
 
+    pub fn with_high_tolerance(mut self, enabled: bool) -> Self {
+        if enabled {
+            use honk_outbound::alive::health_core;
+            self.dns_query_timeout = self
+                .dns_query_timeout
+                .max(Duration::from_millis(health_core::dns_query_timeout_ms(true)));
+            self.dns_dial_timeout = self
+                .dns_dial_timeout
+                .max(Duration::from_millis(health_core::doh_setup_timeout_ms(true)));
+        }
+        self
+    }
+
     pub fn with_client_subnet(mut self, client_subnet: Option<ipnet::Ipv4Net>) -> Self {
         self.client_subnet = client_subnet;
         self

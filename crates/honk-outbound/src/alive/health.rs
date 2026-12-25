@@ -1,8 +1,8 @@
 use super::collection::{SLOW_DIAL_STREAK_MAX, TrafficVerdict};
+use super::health_core;
 use super::{
     AliveDialerSet, EMERGENCY_PROBE_COOLDOWN, GRACE_PERIOD, HealthSignal, IpVersion,
-    MAX_PROBE_BACKOFF_FAILURES, ProbeDomain, RECOVERY_SUCCESSES_NEEDED, alive_index, probe_backoff,
-    probe_failure_threshold, traffic_failure_threshold,
+    MAX_PROBE_BACKOFF_FAILURES, ProbeDomain, alive_index,
 };
 use honk_config::config::{BLOCK_NODE_ID, DIRECT_NODE_ID};
 use std::time::{Duration, Instant};
@@ -292,17 +292,19 @@ impl AliveDialerSet {
         latency: Duration,
     ) -> ProbeChange {
         let idx = alive_index(domain, ipver);
+        let ht = self.high_tolerance();
         let (revived, alive, first) = self.store.with_node_state(node_id, |node| {
             let e = &mut node[idx];
             let was = e.alive;
             if !was {
                 e.consecutive_successes += 1;
             }
-            if was || e.consecutive_successes >= RECOVERY_SUCCESSES_NEEDED {
+            if was || health_core::should_revive(ht, e.consecutive_successes) {
                 e.reset_on_success();
             } else {
                 e.consecutive_failures = 0;
                 e.traffic_failures = 0;
+                e.last_failure_at = None;
                 e.cooldown_until = Instant::now();
                 tracing::debug!(%node_id, ?domain, ?ipver, successes = e.consecutive_successes, "Node recovery pending");
             }
@@ -351,11 +353,12 @@ impl AliveDialerSet {
             return Some(ProbeChange::None);
         }
         let idx = alive_index(domain, ipver);
+        let ht = self.high_tolerance();
         let grace = !force && self.is_in_grace_period(node_id);
         let threshold = if is_traffic {
-            traffic_failure_threshold(domain)
+            health_core::traffic_failure_threshold_for(ht, domain as u8)
         } else {
-            probe_failure_threshold(domain)
+            health_core::probe_failure_threshold_for(ht)
         };
         let (changed, first) = self.store.with_node_state(node_id, |node| {
             let e = &mut node[idx];
@@ -366,29 +369,41 @@ impl AliveDialerSet {
             if grace {
                 return Some((false, node.record_sample(idx)));
             }
+            let now = Instant::now();
+            let elapsed_ms = e.last_failure_at.map_or(u64::MAX, |last| {
+                now.saturating_duration_since(last)
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64
+            });
             let was = e.alive;
             e.consecutive_successes = 0;
             if force {
                 e.consecutive_failures = threshold;
                 e.traffic_failures = threshold;
+                e.last_failure_at = Some(now);
                 e.alive = false;
             } else if is_traffic {
-                e.traffic_failures += 1;
-                if e.traffic_failures >= threshold {
+                let next_failures =
+                    health_core::next_failure_count(ht, e.traffic_failures, elapsed_ms);
+                if next_failures != e.traffic_failures {
+                    e.traffic_failures = next_failures;
+                    e.last_failure_at = Some(now);
+                }
+                if health_core::should_mark_dead(e.traffic_failures, threshold) {
                     e.alive = false;
                 }
             } else {
-                e.consecutive_failures += 1;
-                e.cooldown_until = Instant::now()
-                    + probe_backoff(
-                        self.base_cooldown,
-                        self.max_cooldown,
-                        e.consecutive_failures,
-                    );
+                let next_failures =
+                    health_core::next_failure_count(ht, e.consecutive_failures, elapsed_ms);
+                if next_failures != e.consecutive_failures {
+                    e.consecutive_failures = next_failures;
+                    e.last_failure_at = Some(now);
+                }
+                e.cooldown_until = now + self.effective_probe_backoff(e.consecutive_failures);
                 if e.consecutive_failures >= MAX_PROBE_BACKOFF_FAILURES {
                     e.stopped = true;
                 }
-                if e.consecutive_failures >= threshold {
+                if health_core::should_mark_dead(e.consecutive_failures, threshold) {
                     e.alive = false;
                 }
             }

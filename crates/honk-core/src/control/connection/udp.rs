@@ -653,7 +653,14 @@ impl ControlPlaneHandle {
                 kind,
                 gm,
                 Arc::clone(&published.runtime_registry),
-                Duration::from_millis(config.global.connect_timeout_ms),
+                Duration::from_millis(if config.global.high_tolerance {
+                    config
+                        .global
+                        .connect_timeout_ms
+                        .max(honk_outbound::alive::health_core::connect_timeout_ms(true))
+                } else {
+                    config.global.connect_timeout_ms
+                }),
             )
         };
         let outbound_tracker = self.stats.outbound_tracker(&outbound_name, outbound_kind);
