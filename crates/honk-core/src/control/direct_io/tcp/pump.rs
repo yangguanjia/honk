@@ -219,7 +219,7 @@ impl Pump {
                     offered = spare.iter().map(|part| part.len()).sum();
                 }
                 #[cfg(test)]
-                READS.update(|n| n + 1);
+                READS.set(READS.get() + 1);
                 (&self.socket).read_vectored(spare)
             };
             // Each successful read commits its own prefix before another syscall can see EOF

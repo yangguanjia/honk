@@ -1071,7 +1071,7 @@ pub(crate) fn poll_deadline(
         // target is unchanged, poll below to register the current task.
         if sleep.deadline() != deadline {
             #[cfg(test)]
-            RESETS.update(|n| n + 1);
+            RESETS.set(RESETS.get() + 1);
             sleep.as_mut().reset(deadline);
         }
     } else {

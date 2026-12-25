@@ -804,7 +804,7 @@ impl FlowIo {
         self.poll_protocol(
             |stack| {
                 #[cfg(test)]
-                super::tests::TX_BATCHES.update(|n| n + 1);
+                super::tests::TX_BATCHES.set(super::tests::TX_BATCHES.get() + 1);
                 let mut total = 0;
                 let mut tail = stack.tcp_chunk_size();
                 for chunk in chunks {

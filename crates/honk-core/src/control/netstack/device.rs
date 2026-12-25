@@ -317,7 +317,7 @@ impl PacketDriver {
 impl TunWriter<'_> {
     fn lock(&mut self) -> MutexGuard<'_, ScopeState> {
         #[cfg(test)]
-        WRITER_LOCKS.update(|n| n + 1);
+        WRITER_LOCKS.set(WRITER_LOCKS.get() + 1);
         let shared = &self.driver.scope.0;
         let mut state = shared.inner.lock();
         if let Some(frame) = self.frame.take() {

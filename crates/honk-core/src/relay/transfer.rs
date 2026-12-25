@@ -157,7 +157,7 @@ impl Buffer {
         self.bytes = vec![0; size].into_boxed_slice();
         #[cfg(test)]
         if !_upload {
-            DOWNLINK_COPY_ALLOCS.update(|n| n + 1);
+            DOWNLINK_COPY_ALLOCS.set(DOWNLINK_COPY_ALLOCS.get() + 1);
         }
     }
 
@@ -325,7 +325,7 @@ impl<'a> TlsBatch<'a> {
                     self.slots.push((vec![0; self.chunk].into_boxed_slice(), 0));
                     #[cfg(test)]
                     if self.count == 0 {
-                        DOWNLINK_COPY_ALLOCS.update(|n| n + 1);
+                        DOWNLINK_COPY_ALLOCS.set(DOWNLINK_COPY_ALLOCS.get() + 1);
                     }
                 }
                 let (data, n) = &mut self.slots[self.count];
