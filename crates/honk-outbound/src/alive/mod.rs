@@ -65,7 +65,7 @@ pub const ALIVE_STATES_PER_NODE: usize = ProbeDomain::count() * IpVersion::count
 
 const MAX_PROBE_BACKOFF_FAILURES: u32 = 10;
 /// Consecutive probe successes required to revive a dead node (prevents transient SYN flaps).
-const RECOVERY_SUCCESSES_NEEDED: u32 = 2;
+const RECOVERY_SUCCESSES_NEEDED: u32 = 1;
 /// Startup grace window during which non-forced failures do not count toward node death.
 pub(crate) const GRACE_PERIOD: Duration = Duration::from_secs(60);
 const EMERGENCY_PROBE_COOLDOWN: Duration = Duration::from_secs(2);
@@ -304,7 +304,7 @@ impl AliveDialerSet {
             routed_udp_connectivity_callback: RwLock::default(),
             resolver: RwLock::new(None),
             base_cooldown: Duration::from_secs(5),
-            max_cooldown: Duration::from_secs(300),
+            max_cooldown: Duration::from_secs(10),
             trigger_tx: tx,
             trigger_rx: Mutex::new(Some(rx)),
             trigger_pending: Mutex::new(HashMap::new()),

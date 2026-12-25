@@ -152,7 +152,11 @@ impl DnsService {
                 .map(|(_, used)| used);
             let responses = operation
                 .run(std::pin::pin!(exchange_families(
-                    self, &resources, &domain, source, eligible
+                    self,
+                    &resources,
+                    &domain,
+                    source,
+                    verify.map(|(expected, _)| (expected, eligible)),
                 )))
                 .await?
                 .fail_on_packet_rejection()?;
@@ -413,8 +417,9 @@ async fn exchange_families(
     resources: &DnsResources,
     domain: &str,
     source: Option<SocketAddr>,
-    verification: Option<&AtomicBool>,
+    verify: Option<(IpAddr, Option<&AtomicBool>)>,
 ) -> FamilyResponses {
+    let verification = verify.and_then(|(_, eligible)| eligible);
     // Family futures otherwise multiply through join and cancellation scopes.
     let family = |qtype| {
         Box::pin(async move {
@@ -456,15 +461,44 @@ async fn exchange_families(
                     started.elapsed(),
                 );
             }
-            result.map(|outcome| outcome.rendered).map_err(Into::into)
+            result
+                .map(|outcome| outcome.rendered)
+                .map_err(anyhow::Error::from)
         })
     };
     let (ipv4, ipv6) = match bootstrap::outbound_strategy(resources.strategy) {
         DnsStrategy::Ipv4Only => (Some(family(1).await), None),
         DnsStrategy::Ipv6Only => (None, Some(family(28).await)),
         _ => {
-            let (a, aaaa) = tokio::join!(family(1), family(28));
-            (Some(a), Some(aaaa))
+            if let Some((expected, eligible)) = verify {
+                let want_v4 = expected.is_ipv4();
+                let own_res = family(if want_v4 { 1 } else { 28 }).await;
+                let fatal_own = own_res.as_ref().is_err_and(|e| {
+                    e.downcast_ref::<ExchangeError>()
+                        == Some(&ExchangeError::MissingOriginalDestination)
+                        || honk_outbound::proxy::is_packet_rejection(e)
+                });
+                let attempted =
+                    eligible.is_some_and(|u| u.load(std::sync::atomic::Ordering::Relaxed));
+                let has_own_ip = own_res.as_ref().is_ok_and(|wire| {
+                    honk_dns::wire::extract_ips_with_ttl(wire)
+                        .into_iter()
+                        .any(|(ip, _)| ip.is_ipv4() == want_v4)
+                });
+                let other_res = if fatal_own || attempted || has_own_ip {
+                    None
+                } else {
+                    Some(family(if want_v4 { 28 } else { 1 }).await)
+                };
+                if want_v4 {
+                    (Some(own_res), other_res)
+                } else {
+                    (other_res, Some(own_res))
+                }
+            } else {
+                let (a, aaaa) = tokio::join!(family(1), family(28));
+                (Some(a), Some(aaaa))
+            }
         }
     };
     FamilyResponses { ipv4, ipv6 }

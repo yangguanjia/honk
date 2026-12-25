@@ -323,8 +323,11 @@ async fn verification_privacy_and_family_priority_drive_wire_actions() -> anyhow
                 usize::from(allowed),
                 "unexpected verification dispatch for {expected}"
             );
-            assert!(calls.contains(&("ordinary".into(), other)));
-            assert_eq!(calls.len(), 1 + usize::from(allowed));
+            assert!(
+                !calls.contains(&("ordinary".into(), other)),
+                "unexpected other-family dispatch for {expected}: {calls:?}"
+            );
+            assert_eq!(calls.len(), usize::from(allowed));
         }
     }
     assert_eq!(

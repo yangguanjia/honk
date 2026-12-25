@@ -20,52 +20,65 @@ impl super::DnsIdleResources {
     }
 
     pub(super) fn reap_idle(&self, pressure: bool) -> usize {
-        let registered = self.registered.lock();
-        if !*registered {
-            return 0;
-        }
-        let Some(_admission) = self.admission.admit() else {
-            return 0;
-        };
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return 0;
-        };
-        let udp_pools = if pressure {
-            self.take_idle_udp_pools()
-        } else {
-            Vec::new()
-        };
-        let is_empty: Option<fn(&PooledTransport) -> bool> = if pressure {
-            None
-        } else {
-            Some(PooledTransport::is_empty)
-        };
-        let mut retiring = self.retiring_transports.lock();
-        retiring.udp_pools.extend(udp_pools);
-        let mut reclaimed = 0;
-        for entry in self.entries.values() {
-            let mut transports = entry.transports.lock();
-            reclaimed += transports.prune_closed();
-            for slot in transports.slots.values() {
-                if !pressure && Arc::strong_count(slot) != 1 {
-                    continue;
-                }
-                if pressure
-                    && let Some(teardown) = slot
-                        .with_value(|t| t.stop_builder(true, Duration::MAX))
-                        .flatten()
-                {
-                    retiring.teardowns.spawn_on(teardown, &runtime);
-                }
-                let failed = Arc::clone(&self.transport_tasks_failed);
-                if let Some(teardown) = slot.retire_idle(is_empty, move |transport| async move {
-                    transport.close(&failed, Duration::MAX).await;
-                }) {
-                    retiring.teardowns.spawn_on(teardown, &runtime);
+        let mut expired_streams: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
+        let reclaimed = {
+            let registered = self.registered.lock();
+            if !*registered {
+                return 0;
+            }
+            let Some(_admission) = self.admission.admit() else {
+                return 0;
+            };
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                return 0;
+            };
+            let udp_pools = if pressure {
+                self.take_idle_udp_pools()
+            } else {
+                Vec::new()
+            };
+            let is_empty: Option<fn(&PooledTransport) -> bool> = if pressure {
+                None
+            } else {
+                Some(PooledTransport::is_empty)
+            };
+            let now = tokio::time::Instant::now();
+            let mut retiring = self.retiring_transports.lock();
+            retiring.udp_pools.extend(udp_pools);
+            let mut reclaimed = 0;
+            for entry in self.entries.values() {
+                let mut transports = entry.transports.lock();
+                reclaimed += transports.prune_closed();
+                for slot in transports.slots.values() {
+                    if !pressure && Arc::strong_count(slot) != 1 {
+                        continue;
+                    }
+                    if !pressure
+                        && let Some(expired) = slot
+                            .with_value(|t| t.take_expired_idle(now))
+                            .flatten()
+                    {
+                        expired_streams.push(expired);
+                    }
+                    if pressure
+                        && let Some(teardown) = slot
+                            .with_value(|t| t.stop_builder(true, Duration::MAX))
+                            .flatten()
+                    {
+                        retiring.teardowns.spawn_on(teardown, &runtime);
+                    }
+                    let failed = Arc::clone(&self.transport_tasks_failed);
+                    if let Some(teardown) = slot.retire_idle(is_empty, move |transport| async move {
+                        transport.close(&failed, Duration::MAX).await;
+                    }) {
+                        retiring.teardowns.spawn_on(teardown, &runtime);
+                    }
                 }
             }
-        }
-        retiring.drain(Some(runtime), false, &self.transport_tasks_failed);
+            retiring.drain(Some(runtime), false, &self.transport_tasks_failed);
+            reclaimed
+        };
+        drop(expired_streams);
         reclaimed
     }
 
@@ -158,6 +171,23 @@ impl PooledTransport {
             Self::Doq(t) => t.stop_builder(idle, grace),
             Self::Doh3(t) => t.stop_builder(idle, grace),
             Self::Tcp(_) | Self::Dot(_) => None,
+        }
+    }
+
+    fn take_expired_idle(
+        &self,
+        now: tokio::time::Instant,
+    ) -> Option<Box<dyn std::any::Any + Send>> {
+        match self {
+            Self::Tcp(t) => {
+                let expired = t.take_expired(now);
+                (!expired.is_empty()).then(|| Box::new(expired) as Box<dyn std::any::Any + Send>)
+            }
+            Self::Dot(t) => {
+                let expired = t.take_expired(now);
+                (!expired.is_empty()).then(|| Box::new(expired) as Box<dyn std::any::Any + Send>)
+            }
+            Self::Doh(_) | Self::Doq(_) | Self::Doh3(_) => None,
         }
     }
 

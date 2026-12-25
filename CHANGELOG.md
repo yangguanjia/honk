@@ -6,6 +6,28 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 Entries live in [changes/](changes/) until release.
 
+## [0.1.0-beta.10] - 2026-12-25
+
+### Added
+
+- Integrated all upstream `v0.1.0-beta.8` enhancements (embedded packet/TUN/XDP endpoints, Native API controls, WireGuard outbounds, `honk-io` `io_uring`, `#641` AAAA suppression and `AppDirect` DNS forwarding) with 100% of `v0.1.0-beta.9` custom fixes.
+- Pure Safe Rust (`#![forbid(unsafe_code)]`) lock-free `tc_policy_core` Mealy transducer for deterministic TC interface watcher scheduling, bounded exponential churn backoff (`10ms -> 50ms -> 200ms -> 1s`, `K_MAX = 5` then `60s` steady reconcile), `Absent` quiescence, and `ReconcileFirst` ordering before `UpdateNetworkState`.
+
+### Changed
+
+- Health recovery parameters tuned for faster failover (`RECOVERY_SUCCESSES_NEEDED = 1`, `max_cooldown = 10s`) and default DNS resolve timeout increased to `5000ms`.
+- DNS `TcpPool` and `DotPool` enforce a 5-second idle TTL (`IDLE_STREAM_TTL`) on pooled streams, evicting stale idle connections during both checkout and routine background reaping (`reap_idle`) with all stream drops deferred outside lock scopes.
+- Domain reality verification (`dial_mode: domain`) queries the connection's own IP address family first and short-circuits the opposite family whenever the own-family answer already decides the verification outcome, while preserving upstream `#641` `bootstrap::outbound_strategy` AAAA suppression and `OtherFamilyOnly` semantics.
+- Shadowsocks legacy prologue errors wrap premature EOF with explicit context (`ss prologue: server closed before salt`) for clearer transport diagnostics.
+
+### Fixed
+
+- Proxied DNS-over-TCP and DoT transports drain stale idle streams older than the failing attempt and force a fresh dial on retry instead of returning spurious `SERVFAIL` (`early eof`).
+- TCP and packet sniffing enforce the TLS 1.0–1.3 record version range (`0x0301..=0x0304`) consistently in both `sniff_required_len` and `parse_tls_sni`, and HTTP `Host` header sniffing slices at `\r\n\r\n` before UTF-8 decoding.
+- Hardened Shadowsocks `SsStream`: fast-path reads cap the underlying read slice to staging buffer capacity, report `UnexpectedEof` on mid-chunk truncation, and fuse prologue failures cleanly.
+- TC interface watcher (`iface_watch.rs`) reconciles TCX bindings ahead of `update_network_state()` on `RTM_NEWLINK` without dropping `ControlCommand::NetworkChanged` and replaces `.expect("network-state task")` with logged error handling.
+- eBPF `auxiliary.rs` caches `ifindex` in `AuxiliaryIdentity` and bypasses the 1-second `AUXILIARY_MAP_REFRESH_INTERVAL_NS` throttle only when `from_wan != 0 && snapshot.ifindex != skb_ifindex`, updating `current.ifindex` under the existing `bpf_spin_lock` without changing `RedirectEntry` layout.
+
 ## [0.1.0-beta.8] - 2026-12-24
 
 ### Added

@@ -433,7 +433,7 @@ fn default_connect_timeout_ms() -> u64 {
     3000
 }
 fn default_dns_resolve_timeout_ms() -> u64 {
-    2000
+    5000
 }
 fn default_relay_idle_timeout_secs() -> u64 {
     300
