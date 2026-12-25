@@ -18,8 +18,20 @@ pub const K_MAX: u8 = 5;
 /// Steady-state periodic reconcile interval in milliseconds (60 seconds).
 pub const STEADY_RECONCILE_MS: u64 = 60_000;
 
+/// Scalar backoff ladder rungs in milliseconds (`10ms -> 50ms -> 200ms -> 1s`),
+/// avoiding redundant array-indexing bounds checks in MIR (Representation Shift).
+pub const BACKOFF_RUNG_0_MS: u64 = 10;
+pub const BACKOFF_RUNG_1_MS: u64 = 50;
+pub const BACKOFF_RUNG_2_MS: u64 = 200;
+pub const BACKOFF_RUNG_3_MS: u64 = 1_000;
+
 /// Bounded exponential backoff ladder in milliseconds: `10ms -> 50ms -> 200ms -> 1s`.
-pub const BACKOFF_LADDER_MS: [u64; 4] = [10, 50, 200, 1_000];
+pub const BACKOFF_LADDER_MS: [u64; 4] = [
+    BACKOFF_RUNG_0_MS,
+    BACKOFF_RUNG_1_MS,
+    BACKOFF_RUNG_2_MS,
+    BACKOFF_RUNG_3_MS,
+];
 
 /// Lifecycle state of the watched TC interfaces as observed by the last reconcile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,10 +126,10 @@ pub const fn backoff_delay_ms(retry_index: u8) -> u64 {
         return STEADY_RECONCILE_MS;
     }
     match retry_index {
-        0 => BACKOFF_LADDER_MS[0],
-        1 => BACKOFF_LADDER_MS[1],
-        2 => BACKOFF_LADDER_MS[2],
-        _ => BACKOFF_LADDER_MS[3],
+        0 => BACKOFF_RUNG_0_MS,
+        1 => BACKOFF_RUNG_1_MS,
+        2 => BACKOFF_RUNG_2_MS,
+        _ => BACKOFF_RUNG_3_MS,
     }
 }
 
