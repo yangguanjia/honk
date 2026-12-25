@@ -31,10 +31,12 @@ pub(crate) async fn start_backend(
     #[cfg(feature = "legacy-tc")]
     if !packet && !cli.mock_ebpf {
         // The object uses the real ifindex; attach host ingress before moving its peer.
-        let (guard, dae0) = crate::daens::create_dae0_link()?;
+        let (mut guard, dae0) =
+            crate::daens::create_dae0_link_with_persist(config.global.high_tolerance)?;
         info!(
-            "dae0 link created before eBPF load (ifindex={})",
-            dae0.ifindex()
+            "dae0 link ready before eBPF load (ifindex={}, persist={})",
+            dae0.ifindex(),
+            config.global.high_tolerance
         );
         let object = match &cli.bpf_object {
             Some(path) => {
@@ -65,6 +67,7 @@ pub(crate) async fn start_backend(
         crate::daens::setup_daens_namespace(config.global.tproxy_mark, config.global.tproxy_port)?;
         info!("dae0peer moved to daens netns");
         attach_daens_programs(&mut policy)?;
+        guard.mark_setup_complete();
         info!(
             "Using eBPF TC redirect datapath (tproxy_mark=0x{:x})",
             config.global.tproxy_mark

@@ -62,56 +62,153 @@ impl Dae0Setup {
 /// already treats link-local traffic as local.
 pub(crate) struct Dae0Guard {
     pub ifindex: u32,
+    persist: bool,
+    setup_complete: bool,
 }
 
 impl Dae0Guard {
-    fn new() -> Self {
-        Self { ifindex: 0 }
+    fn new(persist: bool) -> Self {
+        Self {
+            ifindex: 0,
+            persist,
+            setup_complete: false,
+        }
+    }
+
+    pub(crate) fn mark_setup_complete(&mut self) {
+        self.setup_complete = true;
     }
 }
 
 impl Drop for Dae0Guard {
     fn drop(&mut self) {
-        info!("Cleaning up dae0 side effects");
-        // The recorded ifindex keeps cleanup pointed at the device THIS
-        // instance created, never at a same-named replacement.
-        cleanup_dae0_interface((self.ifindex != 0).then_some(self.ifindex));
+        if crate::daens_policy_core::should_delete_dae0_on_drop(self.persist, self.setup_complete) {
+            info!("Cleaning up dae0 side effects");
+            // The recorded ifindex keeps cleanup pointed at the device THIS
+            // instance created, never at a same-named replacement.
+            cleanup_dae0_interface((self.ifindex != 0).then_some(self.ifindex));
+        } else {
+            info!(
+                ifindex = self.ifindex,
+                "Preserving persistent dae0/daens (ifindex invariant); bringing dae0 LINK DOWN"
+            );
+            DAENS_READY.store(false, std::sync::atomic::Ordering::Release);
+            if self.ifindex != 0
+                && let Ok(mut nl) = netlink::NlSock::new()
+            {
+                let _ = nl.set_link_up(self.ifindex, false);
+            }
+        }
     }
 }
 
+fn ignore_already_exists(result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::AlreadyExists
+                || err.raw_os_error() == Some(libc::EEXIST) =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn probe_persisted_dae0() -> Option<(std::os::unix::io::OwnedFd, u32, bool, u32, [u8; 6])> {
+    use std::os::unix::io::OwnedFd;
+
+    if !is_mountpoint(DAENS_NS_PATH) {
+        return None;
+    }
+    let candidate_fd = std::fs::File::open(DAENS_NS_PATH).ok().map(OwnedFd::from)?;
+    let mut nl = netlink::NlSock::new().ok()?;
+    let links = nl.dump_links().ok()?;
+    let dae0_link = links.into_iter().find(|link| link.name == "dae0")?;
+    let dae0_idx = dae0_link.ifindex.get();
+    let is_veth_or_netkit = matches!(dae0_link.kind.as_deref(), Some("veth" | "netkit"));
+    let (peer_idx, peer_mac) = with_ns_fd(&candidate_fd, "probe persisted daens", || {
+        let mut n = netlink::NlSock::new()?;
+        Ok(n.get_link("dae0peer")?)
+    })
+    .ok()?;
+    Some((candidate_fd, dae0_idx, is_veth_or_netkit, peer_idx, peer_mac))
+}
+
 pub(crate) fn create_dae0_link() -> anyhow::Result<(Dae0Guard, Dae0Setup)> {
-    let mut guard = Dae0Guard::new();
+    create_dae0_link_with_persist(false)
+}
 
-    // Stale-state cleanup (previous run): drop the compat bind-mount (the
-    // FD-held namespace dies with its owner process) and any leftover dae0.
-    // The singleton lock guarantees no live sibling owns these names.
-    if is_mountpoint(DAENS_NS_PATH) {
-        let _ = nix::mount::umount2(DAENS_NS_PATH, nix::mount::MntFlags::MNT_DETACH);
-    }
-    if let Ok(idx) = netlink::ifindex_of("dae0")
-        && let Ok(mut nl) = netlink::NlSock::new()
-    {
-        let _ = nl.del_link(idx);
-    }
-
-    // FD-owned namespace (unshare + held FD, compat bind-mount inside).
-    create_daens_namespace()?;
-
+pub(crate) fn create_dae0_link_with_persist(persist: bool) -> anyhow::Result<(Dae0Guard, Dae0Setup)> {
+    let mut guard = Dae0Guard::new(persist);
     let mut nl = netlink::NlSock::new().map_err(|e| anyhow::anyhow!("netlink: {e}"))?;
-    let link_kind = nl
-        .add_link_pair("dae0", "dae0peer")
-        .map_err(|e| anyhow::anyhow!("failed to add dae0 link pair: {e}"))?;
-    info!(kind = ?link_kind, "Created dae0/dae0peer link pair");
 
-    let setup = Dae0Setup::read(&mut nl)?;
-    let (dae0_idx, peer_idx) = (setup.ifindex(), setup.peer_ifindex());
+    let probed = if persist { probe_persisted_dae0() } else { None };
+    let (host_dae0_exists, host_dae0_is_veth_or_netkit, daens_mount_valid, peer_in_daens_valid, peer_mac_nonzero) =
+        match &probed {
+            Some((_, dae0_idx, is_veth_or_netkit, peer_idx, peer_mac)) => (
+                *dae0_idx != 0,
+                *is_veth_or_netkit,
+                true,
+                *peer_idx != 0,
+                *peer_mac != [0; 6],
+            ),
+            None => (false, false, false, false, false),
+        };
 
-    // These are datapath-critical: a "successful" startup without them is
-    // worse than a loud failure.
-    nl.set_link_up(dae0_idx, true)
-        .map_err(|e| anyhow::anyhow!("bring dae0 up: {e}"))?;
-    nl.set_link_up(peer_idx, true)
-        .map_err(|e| anyhow::anyhow!("bring dae0peer up: {e}"))?;
+    let action = crate::daens_policy_core::decide_dae0_action(
+        persist,
+        host_dae0_exists,
+        host_dae0_is_veth_or_netkit,
+        daens_mount_valid,
+        peer_in_daens_valid,
+        peer_mac_nonzero,
+    );
+
+    let setup = if action == crate::daens_policy_core::DAE0_ACTION_REUSE
+        && let Some((candidate_fd, dae0_idx, _, peer_idx, peer_mac)) = probed
+    {
+        let _ = DAENS_FD.get_or_init(|| candidate_fd);
+        let setup = Dae0Setup::new(dae0_idx, peer_idx, peer_mac)?;
+        info!(
+            ifindex = dae0_idx,
+            peer_ifindex = peer_idx,
+            "Reusing persistent dae0/dae0peer link pair (ifindex preserved)"
+        );
+        setup
+    } else {
+        drop(probed);
+        // Stale-state cleanup (previous run): drop the compat bind-mount (the
+        // FD-held namespace dies with its owner process) and any leftover dae0.
+        // The singleton lock guarantees no live sibling owns these names.
+        if is_mountpoint(DAENS_NS_PATH) {
+            let _ = nix::mount::umount2(DAENS_NS_PATH, nix::mount::MntFlags::MNT_DETACH);
+        }
+        if let Ok(idx) = netlink::ifindex_of("dae0") {
+            let _ = nl.del_link(idx);
+        }
+
+        // FD-owned namespace (unshare + held FD, compat bind-mount inside).
+        create_daens_namespace()?;
+
+        let link_kind = nl
+            .add_link_pair("dae0", "dae0peer")
+            .map_err(|e| anyhow::anyhow!("failed to add dae0 link pair: {e}"))?;
+        info!(kind = ?link_kind, "Created dae0/dae0peer link pair");
+
+        let setup = Dae0Setup::read(&mut nl)?;
+        let (dae0_idx, peer_idx) = (setup.ifindex(), setup.peer_ifindex());
+
+        // These are datapath-critical: a "successful" startup without them is
+        // worse than a loud failure.
+        nl.set_link_up(dae0_idx, true)
+            .map_err(|e| anyhow::anyhow!("bring dae0 up: {e}"))?;
+        nl.set_link_up(peer_idx, true)
+            .map_err(|e| anyhow::anyhow!("bring dae0peer up: {e}"))?;
+        setup
+    };
+
+    let dae0_idx = setup.ifindex();
 
     for (key, val) in [
         ("net.ipv4.conf.dae0.rp_filter", "0"),
@@ -157,13 +254,17 @@ pub(crate) fn setup_daens_namespace(tproxy_mark: u32, tproxy_port: u16) -> anyho
     // Host-side dae0 MAC: the L2 next-hop for the daens default route.
     let dae0_mac = netlink::mac_of("dae0").map_err(|e| anyhow::anyhow!("read dae0 MAC: {e}"))?;
     let dae0_idx = netlink::ifindex_of("dae0")?;
-    let peer_idx = netlink::ifindex_of("dae0peer")?;
 
-    // Move dae0peer into daens (BPF programs are already attached).
+    // Move dae0peer into daens when freshly created; on persistent reuse,
+    // dae0peer already resides inside daens.
     let mut nl = NlSock::new().map_err(|e| anyhow::anyhow!("netlink: {e}"))?;
-    nl.set_link_netns_fd(peer_idx, daens_fd()?)
-        .map_err(|e| anyhow::anyhow!("move dae0peer to daens: {e}"))?;
-    info!("Moved dae0peer to daens");
+    if let Ok(peer_idx) = netlink::ifindex_of("dae0peer") {
+        nl.set_link_netns_fd(peer_idx, daens_fd()?)
+            .map_err(|e| anyhow::anyhow!("move dae0peer to daens: {e}"))?;
+        info!("Moved dae0peer to daens");
+    } else {
+        info!("dae0peer already resides in persistent daens namespace");
+    }
 
     let host_v4: std::net::Ipv4Addr = DAENS_HOST_IP.parse().unwrap();
     let peer_v4: std::net::Ipv4Addr = DAENS_PEER_IP.parse().unwrap();
@@ -187,13 +288,13 @@ pub(crate) fn setup_daens_namespace(tproxy_mark: u32, tproxy_port: u16) -> anyho
 
         // fwmark → table 100 with a local default route (v4 + v6 mirror):
         // marked packets are delivered to daens-local sockets.
-        n.add_rule_fwmark(
+        ignore_already_exists(n.add_rule_fwmark(
             FAM_V4,
             tproxy_mark,
             !honk_ebpf_common::DNS_ROUTE_MARK_MASK,
             100,
-        )?;
-        n.add_route(
+        ))?;
+        ignore_already_exists(n.add_route(
             FAM_V4,
             100,
             netlink::ROUTE_LOCAL,
@@ -202,15 +303,15 @@ pub(crate) fn setup_daens_namespace(tproxy_mark: u32, tproxy_port: u16) -> anyho
             None,
             None,
             Some(lo),
-        )?;
+        ))?;
         if ipv6 {
-            n.add_rule_fwmark(
+            ignore_already_exists(n.add_rule_fwmark(
                 FAM_V6,
                 tproxy_mark,
                 !honk_ebpf_common::DNS_ROUTE_MARK_MASK,
                 100,
-            )?;
-            n.add_route(
+            ))?;
+            ignore_already_exists(n.add_route(
                 FAM_V6,
                 100,
                 netlink::ROUTE_LOCAL,
@@ -219,14 +320,14 @@ pub(crate) fn setup_daens_namespace(tproxy_mark: u32, tproxy_port: u16) -> anyho
                 None,
                 None,
                 Some(lo),
-            )?;
+            ))?;
         }
 
         // Link-local /32 on dae0peer. The link-scope route tells the kernel
         // that 169.254.0.1 (dae0) is directly reachable at L2; without it,
         // /32 prevents treating 169.254.0.1 as a valid nexthop.
-        n.addr_op(true, peer, FAM_V4, &peer_v4.octets(), 32)?;
-        n.add_route(
+        ignore_already_exists(n.addr_op(true, peer, FAM_V4, &peer_v4.octets(), 32))?;
+        ignore_already_exists(n.add_route(
             FAM_V4,
             254,
             netlink::ROUTE_UNICAST,
@@ -235,8 +336,8 @@ pub(crate) fn setup_daens_namespace(tproxy_mark: u32, tproxy_port: u16) -> anyho
             Some((&host_v4.octets(), 32)),
             None,
             Some(peer),
-        )?;
-        n.add_route(
+        ))?;
+        ignore_already_exists(n.add_route(
             FAM_V4,
             254,
             netlink::ROUTE_UNICAST,
@@ -245,7 +346,7 @@ pub(crate) fn setup_daens_namespace(tproxy_mark: u32, tproxy_port: u16) -> anyho
             None,
             Some(&host_v4.octets()),
             Some(peer),
-        )?;
+        ))?;
 
         // IPv6 ULA on dae0peer + IPv6 default (non-fatal: v6 path degrades
         // to v4-only rather than aborting startup).
@@ -305,6 +406,11 @@ pub(crate) fn setup_daens_namespace(tproxy_mark: u32, tproxy_port: u16) -> anyho
     // interfaces; this is required for the SYN-ACK path back to the client.
     set_sysctl("net.ipv4.ip_forward", "1")
         .map_err(|e| anyhow::anyhow!("enable net.ipv4.ip_forward: {e}"))?;
+
+    // Ensure host-side dae0 is UP once TCX programs and daens routes are ready
+    // (on persistent reuse, shutdown brought dae0 LINK DOWN).
+    nl.set_link_up(dae0_idx, true)
+        .map_err(|e| anyhow::anyhow!("bring dae0 up after daens setup: {e}"))?;
 
     info!("Configured daens namespace (mark={:#x})", tproxy_mark);
     DAENS_READY.store(true, std::sync::atomic::Ordering::Release);
@@ -488,6 +594,17 @@ pub(crate) fn with_daens_netns<R>(
     op: &str,
     f: impl FnOnce() -> anyhow::Result<R>,
 ) -> anyhow::Result<R> {
+    let daens = daens_fd()
+        .map_err(|error| anyhow::anyhow!("{op}: daens namespace unavailable: {error:#}"))?;
+    with_ns_fd(daens, op, f)
+}
+
+#[cfg(target_os = "linux")]
+fn with_ns_fd<R>(
+    target_ns: &std::os::unix::io::OwnedFd,
+    op: &str,
+    f: impl FnOnce() -> anyhow::Result<R>,
+) -> anyhow::Result<R> {
     static DAENS_SWITCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Restores the saved network namespace on drop, so the original
@@ -522,9 +639,7 @@ pub(crate) fn with_daens_netns<R>(
     let orig_ns = std::fs::File::open("/proc/thread-self/ns/net")
         .map_err(|e| anyhow::anyhow!("{}: open /proc/thread-self/ns/net: {}", op, e))?;
 
-    let daens = daens_fd()
-        .map_err(|error| anyhow::anyhow!("{op}: daens namespace unavailable: {error:#}"))?;
-    nix::sched::setns(daens, nix::sched::CloneFlags::CLONE_NEWNET)
+    nix::sched::setns(target_ns, nix::sched::CloneFlags::CLONE_NEWNET)
         .map_err(|error| anyhow::anyhow!("{op}: setns(daens): {error}"))?;
     let _restore_guard = RestoreNs { fd: orig_ns, op };
     f()

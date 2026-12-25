@@ -26,6 +26,7 @@ pub mod control;
 mod dae0_addresses;
 #[cfg(feature = "legacy-tc")]
 pub mod daens;
+pub mod daens_policy_core;
 pub(crate) mod degradations;
 pub mod dns;
 pub(crate) mod download_route;
