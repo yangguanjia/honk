@@ -69,7 +69,7 @@ pub static DATAPATH_FLAGS_MAP: Array<u32, 1, 0> = Array::new();
 pub static BYPASS_CGROUP_IDS: HashMap<u64, u8, 64> = HashMap::new();
 
 /// Wave 3 Layer-3 anchor: hot-reloadable socket marks (`global { bypass_marks }`,
-/// e.g. Cloudflare WARP `0x100cf`) bypassed at O(1) without modifying 44B `DaeParam`.
+/// e.g. outer tunnel fwmark `0x1234`) bypassed at O(1) without modifying 44B `DaeParam`.
 #[btf_map]
 pub static BYPASS_MARKS_MAP: HashMap<u32, u8, 32> = HashMap::new();
 

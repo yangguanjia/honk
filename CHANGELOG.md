@@ -10,12 +10,30 @@ Entries live in [changes/](changes/) until release.
 
 ### Added
 
-- Integrated all upstream `v0.1.0-beta.8` enhancements (embedded packet/TUN/XDP endpoints, Native API controls, WireGuard outbounds, `honk-io` `io_uring`, `#641` AAAA suppression and `AppDirect` DNS forwarding) with 100% of `v0.1.0-beta.9` custom fixes.
-- Pure Safe Rust (`#![forbid(unsafe_code)]`) lock-free `tc_policy_core` Mealy transducer for deterministic TC interface watcher scheduling, bounded exponential churn backoff (`10ms -> 50ms -> 200ms -> 1s`, `K_MAX = 5` then `60s` steady reconcile), `Absent` quiescence, and `ReconcileFirst` ordering before `UpdateNetworkState`.
+- **Full `beta.8` + `beta.9` Integration**: Integrated all upstream `v0.1.0-beta.8` enhancements (embedded packet/TUN/XDP endpoints, Native API controls, WireGuard outbounds, `honk-io` `io_uring`, `#641` AAAA suppression and `AppDirect` DNS forwarding) with 100% of `v0.1.0-beta.9` custom fixes, while restoring default mode (`high_tolerance: false`) to 100% upstream `beta.8` parameter parity.
+- **Wave 0 — Zero-Regression 3-Part TC Stabilization & Startup-Order Decoupling**:
+  - Pure Safe Rust (`#![forbid(unsafe_code)]`) lock-free `tc_policy_core` Mealy transducer for deterministic TC interface watcher scheduling, bounded exponential churn backoff (`10ms -> 50ms -> 200ms -> 1s`, `K_MAX = 5` then `60s` steady reconcile), `Absent` quiescence, and `ReconcileFirst` ordering before `UpdateNetworkState` (strictly preserving native TCX tail order `BPF_F_AFTER`).
+  - Decouples `honk-core` and outer tunnel/WAN interface startup order: starting `honk-core` before dynamic WAN interfaces exist enters clean `Absent` standby and auto-binds Ingress/Egress TCX on `RTM_NEWLINK` (~137 µs), with zero restarts required.
+- **Wave 0 — One-Click `global { high_tolerance: true }` Mode (`health_core.rs`)**:
+  - Pure Safe Rust (`#![forbid(unsafe_code)]`) lock-free scalar profile calibrated for 50% bidirectional packet-loss jitter (`12s` connect, `8s` DNS query, `15s` DNS resolve, `18s` DoH setup, `5s` debounce, `1`-success instant revival, `1s -> 2s -> 4s -> 8s` capped cooldown).
+  - Eliminates suicidal probe halting (`should_stop_probing` is unconditionally `false` under `high_tolerance: true`, never entering `stopped = true` regardless of consecutive failures).
+- **Wave 0 — Persistent `dae0` `ifindex` Anchor (`daens_policy_core.rs`, 0 nft shims, 0 leak)**:
+  - When `high_tolerance: true`, `dae0` persists with invariant `ifindex` across sole `honk-core` restarts (`LINK DOWN` on drop, idempotent `daens` setup, kernel auto-reclaim of FD-owned TCX/sk_lookup/cgroup links).
+- **Wave 1 — Priority-Partitioned Dial Budget (`dial_budget_core.rs`)**:
+  - Pure Safe Rust (`#![forbid(unsafe_code)]`) lock-free `u32` admission core reserving `min(12, total / 4)` critical dial slots for health probes and DNS so bulk connection bursts cannot starve control-plane self-healing.
+- **Wave 2 — Staggered Bounded `k`-Shot UDP DNS Hedging (`dns_hedge_core.rs`, `high_tolerance` only)**:
+  - Pure Safe Rust (`#![forbid(unsafe_code)]`) staggered `0 -> 250 -> 500ms` (`k <= 3`) UDP DNS hedging reusing existing `udp_pool` sockets and `Pending` demux (0 extra sockets/FDs; strictly `k = 1` in default mode).
+- **Wave 3 — `pname` Auto-Anchored `cgroup_id` + `global { bypass_marks }` Kernel Fast-Path (`pname_anchor_core.rs`, `mark_bypass_core.rs`)**:
+  - Preserves Layer 1 `bpf_get_current_comm` capture (`capture.rs:42-58`), adds BPF `HashMap` `BYPASS_CGROUP_IDS` (auto-enrolling exclusive systemd `*.service` cgroups for `pname -> direct` rules with anti-false-bypass guard) and hot-reloadable `global { bypass_marks: 0x1234 }` via `BYPASS_MARKS_MAP` in `honk-ebpf/src/egress.rs`, leaving the 44-byte `DaeParam` ABI 100% untouched.
+- **Wave 4 — Full 5-Level Non-Suicidal Observability Gate (`observability_core.rs`, `high_tolerance` only)**:
+  - Pure Safe Rust (`#![forbid(unsafe_code)]`) lock-free `ERROR`/`WARN`/`INFO`/`DEBUG`/`TRACE` gate ensuring state transitions are never dropped and jitter storms remain bounded without triggering suicidal cooldowns (0 extra logs in default mode).
+- **Tier 4 Machine-Checked Formal Verification (`proof/`)**:
+  - 9/9 untainted `cargo anneal verify` Receipt v3s (`linux_bwrap`, `status = selected_unit_verified`, `taint_reasons = []`, 0 `sorry`, standard Lean axioms only) covering `tc_policy_core`, `health_core`, `health_core_stop`, `daens_policy_core`, `pname_anchor_core`, `dns_hedge_core`, `mark_bypass_core`, `observability_core`, and `dial_budget_core`.
+  - 6/6 `PaperLib` axiom audits passed (`MealyTransducer`, `BernoulliBernstein`, `FosterDrift`, `PollaczekKhinchin`, `AgeOfInformation`, `BinaryErasure`).
 
 ### Changed
 
-- Health recovery parameters tuned for faster failover (`RECOVERY_SUCCESSES_NEEDED = 1`, `max_cooldown = 10s`) and default DNS resolve timeout increased to `5000ms`.
+- Default mode (`high_tolerance: false`) keeps 100% upstream `v0.1.0-beta.8` timeouts, probe cooldowns, and DNS single-shot behavior; high-jitter resilience is opt-in via `global { high_tolerance: true }`.
 - DNS `TcpPool` and `DotPool` enforce a 5-second idle TTL (`IDLE_STREAM_TTL`) on pooled streams, evicting stale idle connections during both checkout and routine background reaping (`reap_idle`) with all stream drops deferred outside lock scopes.
 - Domain reality verification (`dial_mode: domain`) queries the connection's own IP address family first and short-circuits the opposite family whenever the own-family answer already decides the verification outcome, while preserving upstream `#641` `bootstrap::outbound_strategy` AAAA suppression and `OtherFamilyOnly` semantics.
 - Shadowsocks legacy prologue errors wrap premature EOF with explicit context (`ss prologue: server closed before salt`) for clearer transport diagnostics.

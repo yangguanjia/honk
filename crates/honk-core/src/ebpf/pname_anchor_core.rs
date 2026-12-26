@@ -9,7 +9,7 @@
 //! - `PaperLib.Computability.Automata.MealyTransducer`
 //!
 //! Ensures that pre-existing sockets of `pname(...) -> direct(must)` daemons
-//! (e.g. `warp-svc` started before `honk-core`) are enrolled into `BYPASS_CGROUP_IDS`
+//! (e.g. an outer tunnel service started before `honk-core`) are enrolled into `BYPASS_CGROUP_IDS`
 //! ONLY when their cgroup is an exclusive `*.service` unit — strictly rejecting
 //! shared desktop slices (`user.slice`, `session-*.scope`, `init.scope`, root `/`)
 //! to guarantee zero collateral damage.
@@ -31,7 +31,7 @@ pub const fn should_enroll_cgroup(
     is_systemd_service && !is_shared_user_slice && single_service_exclusive && comm_matches_target
 }
 
-/// Classifies a cgroup v2 relative path from `/proc/<pid>/cgroup` (e.g. `0::/system.slice/warp-svc.service`)
+/// Classifies a cgroup v2 relative path from `/proc/<pid>/cgroup` (e.g. `0::/system.slice/tunnel.service`)
 /// into `(is_systemd_service, is_shared_user_slice, single_service_exclusive)`.
 pub fn classify_cgroup_v2_path(rel_path: &str) -> (bool, bool, bool) {
     let trimmed = rel_path.trim();
@@ -136,7 +136,7 @@ mod tests {
 
     #[test]
     fn classify_rejects_shared_slices_and_accepts_system_service() {
-        let (svc, shared, excl) = classify_cgroup_v2_path("/system.slice/warp-svc.service");
+        let (svc, shared, excl) = classify_cgroup_v2_path("/system.slice/tunnel.service");
         assert!(should_enroll_cgroup(svc, shared, excl, true));
 
         let (svc, shared, excl) =

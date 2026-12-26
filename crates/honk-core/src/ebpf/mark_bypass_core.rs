@@ -20,9 +20,9 @@ mod tests {
 
     #[test]
     fn mark_bypass_witnesses() {
-        assert!(should_bypass_mark(0x100cf, 0x100cf, 0xffff_ffff));
-        assert!(!should_bypass_mark(0x100cf, 0, 0));
-        assert!(!should_bypass_mark(0x100ce, 0x100cf, 0xffff_ffff));
-        assert!(should_bypass_mark(0x100cf, 0x000cf, 0x0000_0fff));
+        assert!(should_bypass_mark(0x1234, 0x1234, 0xffff_ffff));
+        assert!(!should_bypass_mark(0x1234, 0, 0));
+        assert!(!should_bypass_mark(0x1235, 0x1234, 0xffff_ffff));
+        assert!(should_bypass_mark(0x1234, 0x0234, 0x0000_0fff));
     }
 }

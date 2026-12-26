@@ -3,7 +3,7 @@
 //! for persistent `dae0` / `daens` reuse across `honk-core` restarts.
 //!
 //! Preserving `dae0`'s kernel `ifindex` across restarts keeps external firewall
-//! rules (such as `warp-svc`'s static `iif/oif "dae0"` in `table inet cloudflare-warp`)
+//! rules (such as outer firewall static `iif/oif "dae0"` rules)
 //! valid without nftables shims or restarting outer tunnel daemons, while
 //! failing closed to a clean recreate whenever any persisted invariant is missing.
 //!

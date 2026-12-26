@@ -204,7 +204,7 @@ global_config! {
     /// for nested/high-loss outer tunnels (default: false = 100% upstream beta.8).
     #[serde(default)]
     pub high_tolerance: bool,
-    /// Optional socket marks (e.g. `0x100cf` for Cloudflare WARP) bypassed at
+    /// Optional socket marks (e.g. `0x1234` for an outer tunnel daemon) bypassed at
     /// O(1) directly in TC WAN egress via `BYPASS_MARKS_MAP` (hot-reloadable,
     /// preserves 44B `DaeParam` ABI).
     #[serde(default)]
