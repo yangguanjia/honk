@@ -52,15 +52,18 @@ pub const fn can_admit_dial(
     total_cap: u32,
     reserved_critical: u32,
 ) -> bool {
-    let total_active = active_bulk.saturating_add(active_critical);
-    if total_active >= total_cap {
+    if active_bulk >= total_cap {
+        return false;
+    }
+    if active_critical >= total_cap - active_bulk {
         return false;
     }
     if is_critical {
         true
+    } else if reserved_critical >= total_cap {
+        false
     } else {
-        let bulk_cap = total_cap.saturating_sub(reserved_critical);
-        active_bulk < bulk_cap
+        active_bulk < total_cap - reserved_critical
     }
 }
 
