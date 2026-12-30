@@ -241,10 +241,14 @@ impl DialContext {
                                 Some(route) => honk_outbound::proxy::DialRef::Route(route),
                                 None => honk_outbound::proxy::DialRef::Node(proxy.node.id),
                             };
-                            proxy
-                                .registry
-                                .dial_ref(Arc::clone(generation), dial, address, None, budget)
-                                .await
+                            Box::pin(generation.scope_critical_dials(proxy.registry.dial_ref(
+                                Arc::clone(generation),
+                                dial,
+                                address,
+                                None,
+                                budget,
+                            )))
+                            .await
                         } else if proxy.route.is_some() {
                             anyhow::bail!("a route needs a runtime generation")
                         } else {

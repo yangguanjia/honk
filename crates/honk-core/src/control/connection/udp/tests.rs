@@ -1568,6 +1568,7 @@ impl honk_outbound::alive::UdpProber for UdpRtts {
                 dns: None,
                 data_path: Some(Ok(latency)),
                 observations: [None; 2],
+                ..Default::default()
             }
         })
     }

@@ -374,8 +374,8 @@ pub struct GroupManager {
     urltest_cache: RwLock<HashMap<String, UrlTestSelections>>,
     /// Per-group TCP/UDP round-robin counters for LoadBalance.
     lb_counters: HashMap<String, [AtomicUsize; 2]>,
-    /// Per-group TCP/UDP Fallback pins.
-    fallback_cache: RwLock<HashMap<String, [Option<String>; 2]>>,
+    /// Per-group `(SelectionNetwork, IpVersion)` Fallback pins (`[net][family]`).
+    fallback_cache: RwLock<HashMap<String, [[Option<String>; 2]; 2]>>,
     /// One publication barrier for both Selector networks and their revision.
     selector_choice: RwLock<SelectorStorage>,
     /// Per-group rate limiter for the sole TCP leaf's last-resort warning.

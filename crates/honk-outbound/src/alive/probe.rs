@@ -210,16 +210,22 @@ impl AliveDialerSet {
         }
     }
 
-    fn apply_probe_result(
+    pub(super) fn apply_probe_result(
         &self,
         node_id: Uuid,
         registration: Option<&Arc<RegisteredNode>>,
         domain: ProbeDomain,
         ipver: IpVersion,
         latency: Option<Duration>,
+        cancel: &ProbeCancellation,
     ) {
+        if cancel.is_network_stale() {
+            return;
+        }
         let registered = self.registered.read();
-        if !Self::same_registration(registered.nodes.get(&node_id), registration) {
+        if cancel.is_network_stale()
+            || !Self::same_registration(registered.nodes.get(&node_id), registration)
+        {
             return;
         }
         let changed = match latency {
@@ -232,7 +238,8 @@ impl AliveDialerSet {
         // a reentrant resolver/callback must not authorize another old update.
         drop(registered);
         self.notify_probe_change(changed, node_id, domain, ipver, latency.is_some(), || {
-            Self::same_registration(self.registered.read().nodes.get(&node_id), registration)
+            !cancel.is_network_stale()
+                && Self::same_registration(self.registered.read().nodes.get(&node_id), registration)
         });
     }
 
@@ -325,17 +332,11 @@ impl AliveDialerSet {
         // cascade into all nodes being marked dead simultaneously.
         // Configured dae-format literal fallbacks remain usable when DNS
         // resolution fails or is locally refused.
-        let port = target.port();
         let cached = self.check_url_ips.read().clone();
         let addrs: Vec<SocketAddr> = if cached.is_empty() {
-            // Cache miss — one-time resolution via the installed resolver.
-            let resolved = self
-                .resolve_host_in(hostname, port, cancel)
-                .await
-                .unwrap_or_default();
-            let ips = Self::merge_check_addrs(resolved, &check_url, port);
-            *self.check_url_ips.write() = ips.clone();
-            ips
+            // Cache miss — refresh via 4-Tier split-horizon-safe bootstrap (ResolveHook -> literals -> cold-start bootstrap).
+            self.refresh_check_ips_in(cancel).await;
+            self.check_url_ips.read().clone()
         } else {
             cached
         };
@@ -400,6 +401,7 @@ impl AliveDialerSet {
                         ProbeDomain::Tcp,
                         ipver,
                         Some(elapsed),
+                        cancel,
                     );
                     any_ok = true;
                 }
@@ -412,6 +414,7 @@ impl AliveDialerSet {
                             ProbeDomain::Tcp,
                             ipver,
                             None,
+                            cancel,
                         );
                     }
                     return any_ok;
@@ -423,6 +426,7 @@ impl AliveDialerSet {
                         ProbeDomain::Tcp,
                         ipver,
                         None,
+                        cancel,
                     );
                 }
             }
@@ -619,6 +623,7 @@ impl AliveDialerSet {
                     ProbeDomain::Tcp,
                     IpVersion::V4,
                     None,
+                    cancel,
                 );
                 self.apply_probe_result(
                     node_id,
@@ -626,6 +631,7 @@ impl AliveDialerSet {
                     ProbeDomain::Tcp,
                     IpVersion::V6,
                     None,
+                    cancel,
                 );
                 return false;
             }
@@ -677,7 +683,7 @@ impl AliveDialerSet {
             let operation = async {
                 match &generation {
                     Some(g) => {
-                        g.scope_dials(crate::runtime::admit_physical_dial(connect))
+                        g.scope_critical_dials(crate::runtime::admit_physical_dial(connect))
                             .await
                     }
                     None => connect.await,
@@ -720,7 +726,14 @@ impl AliveDialerSet {
                 guard.finish(outcome);
             }
             tracing::debug!(node = node_name, addr = %a, ?outcome, "Raw TCP health probe");
-            self.apply_probe_result(node_id, registration, ProbeDomain::Tcp, ipver, latency);
+            self.apply_probe_result(
+                node_id,
+                registration,
+                ProbeDomain::Tcp,
+                ipver,
+                latency,
+                cancel,
+            );
             any_ok |= latency.is_some();
         }
 
@@ -810,8 +823,18 @@ impl AliveDialerSet {
         };
 
         const IPVERS: [IpVersion; 2] = [IpVersion::V4, IpVersion::V6];
-        let outcome = prober.probe_udp(node_id, domains, timeout, cancel).await;
-        for observation in outcome.observations.into_iter().flatten() {
+        let outcome = prober
+            .probe_udp(node_id, domains, timeout, cancel.clone())
+            .await;
+        if cancel.is_cancelled() {
+            return false;
+        }
+        for observation in outcome
+            .observations
+            .into_iter()
+            .chain(std::iter::once(outcome.dns_v6_observation))
+            .flatten()
+        {
             self.record_health_observation(node_id, registration.as_ref(), observation);
         }
         let measured = |result: Option<anyhow::Result<Duration>>| {
@@ -821,13 +844,56 @@ impl AliveDialerSet {
                     .is_err_and(|e| crate::fault::is_local_refusal(e.as_ref()))
             })
         };
-        let (dns, data) = (measured(outcome.dns), measured(outcome.data_path));
-        tracing::debug!(node = %node_id, ?dns, ?data, "UDP health probe");
+        let (dns_v4, dns_v6, data) = (
+            measured(outcome.dns),
+            measured(outcome.dns_v6),
+            measured(outcome.data_path),
+        );
+        tracing::debug!(node = %node_id, ?dns_v4, ?dns_v6, ?data, "UDP health probe");
         let apply = |domain, family, latency| {
-            self.apply_probe_result(node_id, registration.as_ref(), domain, family, latency);
+            self.apply_probe_result(
+                node_id,
+                registration.as_ref(),
+                domain,
+                family,
+                latency,
+                &cancel,
+            );
         };
+        // True dual-stack UDP DNS path: when an independent V6 DNS result is present,
+        // apply V4 and V6 orthogonally without fake V4->V6 fanout.
+        if dns_v6.is_some() {
+            let data_ok = data.as_ref().and_then(|r| r.as_ref().ok()).copied();
+            let mut any_ok = false;
+            for (family, dns_res) in [(IpVersion::V4, dns_v4), (IpVersion::V6, dns_v6)] {
+                match (dns_res, data_ok) {
+                    (Some(Err(_)), Some(elapsed)) => {
+                        apply(ProbeDomain::DnsUdp, family, None);
+                        apply(ProbeDomain::DataUdp, family, Some(elapsed));
+                        any_ok = true;
+                    }
+                    (Some(result), _) => {
+                        let elapsed = result.ok();
+                        apply(ProbeDomain::DataUdp, family, data_ok.or(elapsed));
+                        apply(ProbeDomain::DnsUdp, family, elapsed);
+                        any_ok |= elapsed.is_some() || data_ok.is_some();
+                    }
+                    (None, Some(elapsed)) => {
+                        apply(ProbeDomain::DataUdp, family, Some(elapsed));
+                        any_ok = true;
+                    }
+                    (None, None) => {
+                        if data.is_some() {
+                            apply(ProbeDomain::DataUdp, family, None);
+                        }
+                    }
+                }
+            }
+            return any_ok;
+        }
+        // Legacy / V4-only single-target fanout path (when no V6 UDP DNS target was probed).
         let both = |domain, latency| IPVERS.into_iter().for_each(|v| apply(domain, v, latency));
-        if let (Some(Err(_)), Some(Ok(elapsed))) = (&dns, &data) {
+        if let (Some(Err(_)), Some(Ok(elapsed))) = (&dns_v4, &data) {
             // A DNS down edge can retire endpoints. Publish it before the sibling's
             // recovery, with a fresh registration check for each individual callback.
             for family in IPVERS {
@@ -836,7 +902,7 @@ impl AliveDialerSet {
             }
             return true;
         }
-        if let Some(result) = dns {
+        if let Some(result) = dns_v4 {
             let elapsed = result.ok();
             // A single HTTPS target without H3 must not close the generic UDP slot.
             both(ProbeDomain::DataUdp, data.and_then(Result::ok).or(elapsed));

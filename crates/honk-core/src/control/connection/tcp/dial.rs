@@ -228,12 +228,17 @@ impl ControlPlaneHandle {
                 }
                 match result {
                     Ok((stream, fresh)) => {
+                        let dst_ipver = if destination.is_ipv4() {
+                            IpVersion::V4
+                        } else {
+                            IpVersion::V6
+                        };
                         if stamp.is_none()
                             && fresh
                             && self.alive_set.report_dial_latency(
                                 target.node.id,
                                 ProbeDomain::Tcp,
-                                ipver,
+                                dst_ipver,
                                 elapsed,
                             )
                         {
@@ -274,12 +279,17 @@ impl ControlPlaneHandle {
                                 e.as_ref(),
                             );
                         } else if let Some(owner) = target.failure_owner(&e) {
+                            let dst_ipver = if destination.is_ipv4() {
+                                IpVersion::V4
+                            } else {
+                                IpVersion::V6
+                            };
                             report_dial_failure_origin_if_current(
                                 runtime_generation,
                                 &self.alive_set,
                                 owner,
                                 ProbeDomain::Tcp,
-                                ipver,
+                                dst_ipver,
                                 &e,
                             );
                         }

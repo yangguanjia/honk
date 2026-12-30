@@ -34,6 +34,7 @@ pub struct ProbeCancellation {
     pub(crate) score_wave: Option<Arc<crate::group::score::wave::Wave>>,
     mode: Option<tokio::sync::watch::Sender<HealthMode>>,
     automatic: Option<tokio::sync::watch::Sender<bool>>,
+    network_epoch: Option<(tokio::sync::watch::Sender<u64>, u64)>,
     resolver_tasks: Option<Arc<crate::runtime::TaskOwner>>,
     probe_semaphore: Option<Arc<tokio::sync::Semaphore>>,
 }
@@ -66,25 +67,44 @@ impl ProbeCancellation {
         Ok(Some(permit))
     }
 
+    pub fn is_network_stale(&self) -> bool {
+        self.network_epoch
+            .as_ref()
+            .is_some_and(|(tx, captured)| *tx.borrow() != *captured)
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.mode
             .as_ref()
             .is_some_and(|mode| *mode.borrow() != HealthMode::Running)
             || self.automatic.as_ref().is_some_and(|gate| !*gate.borrow())
+            || self.is_network_stale()
     }
     pub async fn cancelled(&self) {
         let Some(sender) = self.mode.as_ref() else {
             return std::future::pending().await;
         };
         let mut mode = sender.subscribe();
+        let wait_network = async {
+            if let Some((tx, captured)) = &self.network_epoch {
+                let mut rx = tx.subscribe();
+                let _ = rx.wait_for(|epoch| *epoch != *captured).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
         if let Some(automatic) = &self.automatic {
             let mut gate = automatic.subscribe();
             tokio::select! {
                 _ = gate.wait_for(|enabled| !enabled) => {},
                 _ = mode.wait_for(|mode| *mode != HealthMode::Running) => {},
+                _ = wait_network => {},
             }
         } else {
-            let _ = mode.wait_for(|mode| *mode != HealthMode::Running).await;
+            tokio::select! {
+                _ = mode.wait_for(|mode| *mode != HealthMode::Running) => {},
+                _ = wait_network => {},
+            }
         }
     }
 
@@ -191,10 +211,12 @@ impl AliveDialerSet {
             return Err(HealthCheckError::Stopped);
         }
         control.active += 1;
+        let captured_network_epoch = *self.network_probe_epoch.borrow();
         Ok(ProbeCancellation {
             score_wave: None,
             mode: Some(self.health_mode.clone()),
             automatic: automatic.then(|| self.auto_probe_enabled.clone()),
+            network_epoch: Some((self.network_probe_epoch.clone(), captured_network_epoch)),
             probe_semaphore: Some(Arc::clone(&self.probe_semaphore)),
             resolver_tasks: self.store.health_observations.read().is_some().then(|| {
                 let slot = if automatic {
@@ -744,7 +766,10 @@ impl AliveDialerSet {
         let mut cancel = permit.cancellation();
         let wave = self.open_score_wave(true);
         cancel.score_wave = Some(wave.clone());
-        if !score_only || self.check_url_ips.read().is_empty() {
+        if !score_only
+            || self.check_url_ips.read().is_empty()
+            || self.check_url_provisional.load(Ordering::Acquire)
+        {
             self.refresh_check_ips_in(&cancel).await;
         }
 
@@ -941,14 +966,26 @@ impl AliveDialerSet {
                 _ = this.url_group_wake_notify.notified(), if emergency_workers.len() < concurrency => {}
                 node = trigger_rx.recv(), if emergency_workers.len() < concurrency => {
                     if let Some(id) = node {
+                        let mask = this.take_trigger_mask(id);
+                        let run_tcp = (mask & TRIGGER_MASK_TCP) != 0;
+                        let run_udp = (mask & TRIGGER_MASK_UDP) != 0;
+                        let run_custom = (mask & TRIGGER_MASK_CUSTOM_URLS) != 0;
                         {
                             let mut states = this.store.states.write();
-                            // The emergency probe runs TCP only; UDP
-                            // backoff stays with the UDP domains.
                             if let Some(entry) = states.get_mut(&id) {
-                                for ipver in [IpVersion::V4, IpVersion::V6] {
-                                    entry[alive_index(ProbeDomain::Tcp, ipver)]
-                                        .cooldown_until = Instant::now();
+                                if run_tcp {
+                                    for ipver in [IpVersion::V4, IpVersion::V6] {
+                                        entry[alive_index(ProbeDomain::Tcp, ipver)]
+                                            .cooldown_until = Instant::now();
+                                    }
+                                }
+                                if run_udp {
+                                    for domain in [ProbeDomain::DnsUdp, ProbeDomain::DataUdp] {
+                                        for ipver in [IpVersion::V4, IpVersion::V6] {
+                                            entry[alive_index(domain, ipver)]
+                                                .cooldown_until = Instant::now();
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -956,8 +993,21 @@ impl AliveDialerSet {
                         emergency_workers.spawn(async move {
                             if let Ok(permit) = this.acquire_health_probe_for(true) {
                                 let cancel = permit.cancellation();
-                                this.probe_node_in(id, timeout, &cancel).await;
-                                if this.take_trigger_custom_urls(id) {
+                                if run_tcp {
+                                    this.probe_node_in(id, timeout, &cancel).await;
+                                }
+                                if run_udp && !cancel.is_cancelled() {
+                                    let reg = this.registered.read().nodes.get(&id).cloned();
+                                    this.probe_udp_in(
+                                        id,
+                                        UdpProbeDomains::BOTH,
+                                        timeout,
+                                        reg,
+                                        cancel.clone(),
+                                    )
+                                    .await;
+                                }
+                                if run_custom && !cancel.is_cancelled() {
                                     this.run_custom_url_sweep(
                                         CustomUrlSweep::NodeTriggered { node_id: id },
                                         timeout,

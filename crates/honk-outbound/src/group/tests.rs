@@ -3127,3 +3127,101 @@ async fn cached_idle_activity_slot_obeys_sync_idle_groups_generation_changes() {
     tokio::time::sleep(Duration::from_millis(65)).await;
     assert!(alive.is_group_idle("fb"));
 }
+
+#[test]
+fn wave_b3_fallback_v6_blip_does_not_hijack_v4_pin() {
+    use crate::alive::HealthSignal;
+    let id4 = uuid::Uuid::new_v4();
+    let id6 = uuid::Uuid::new_v4();
+    let primary = make_node(id4, "primary");
+    let standby = make_node(id6, "standby");
+    let alive = Arc::new(AliveDialerSet::new());
+    alive.set_high_tolerance(true);
+    let group = make_group("proxy", GroupPolicy::Fallback, vec![id4, id6]);
+    let manager = GroupManager::with_alive_set(&[group], &[primary, standby], Some(alive.clone()));
+
+    // Initial V4 TCP selects & pins primary.
+    assert_eq!(
+        manager.select_node_for_domain("proxy", ProbeDomain::Tcp, IpVersion::V4).map(|n| n.id),
+        Some(id4)
+    );
+    assert_eq!(
+        manager.get_fallback_selection_for_family("proxy", SelectionNetwork::Tcp, IpVersion::V4),
+        Some("primary".into())
+    );
+
+    // Kill primary on (Tcp, V6) only; V6 selects standby, V4 MUST remain pinned on primary!
+    alive.apply_signal(HealthSignal::ForceDown(id4, ProbeDomain::Tcp, IpVersion::V6));
+    assert_eq!(
+        manager.select_node_for_domain("proxy", ProbeDomain::Tcp, IpVersion::V6).map(|n| n.id),
+        Some(id6)
+    );
+    assert_eq!(
+        manager.get_fallback_selection_for_family("proxy", SelectionNetwork::Tcp, IpVersion::V6),
+        Some("standby".into())
+    );
+    assert_eq!(
+        manager.select_node_for_domain("proxy", ProbeDomain::Tcp, IpVersion::V4).map(|n| n.id),
+        Some(id4)
+    );
+    assert_eq!(
+        manager.get_fallback_selection_for_family("proxy", SelectionNetwork::Tcp, IpVersion::V4),
+        Some("primary".into())
+    );
+}
+
+#[test]
+fn wave_b3_pulse_failover_return_and_blackout_pacing() {
+    use crate::alive::HealthSignal;
+    let id4 = uuid::Uuid::new_v4();
+    let id6 = uuid::Uuid::new_v4();
+    let primary = make_node(id4, "primary");
+    let standby = make_node(id6, "standby");
+    let alive = Arc::new(AliveDialerSet::new());
+    alive.set_high_tolerance(true);
+    let group = make_group("proxy", GroupPolicy::Fallback, vec![id4, id6]);
+    let manager = GroupManager::with_alive_set(&[group], &[primary, standby], Some(alive.clone()));
+
+    // 1. Burst coalescing: 20 rapid failures within 1000ms drop vitality only once (1024 -> 896),
+    //    staying on primary (no flap).
+    for _ in 0..20 {
+        alive.apply_signal(HealthSignal::TrafficFailure(id4, ProbeDomain::Tcp, IpVersion::V4));
+    }
+    assert_eq!(alive.vitality_for(id4, ProbeDomain::Tcp, IpVersion::V4), 896);
+    assert_eq!(
+        manager.select_node_for_domain("proxy", ProbeDomain::Tcp, IpVersion::V4).map(|n| n.id),
+        Some(id4)
+    );
+
+    // 2. Force primary to 0 -> switches decisively to standby (1024 > 0 + 512).
+    alive.apply_signal(HealthSignal::ForceDown(id4, ProbeDomain::Tcp, IpVersion::V4));
+    assert_eq!(alive.vitality_for(id4, ProbeDomain::Tcp, IpVersion::V4), 0);
+    assert_eq!(
+        manager.select_node_for_domain("proxy", ProbeDomain::Tcp, IpVersion::V4).map(|n| n.id),
+        Some(id6)
+    );
+
+    // 3. 3-probe hysteresis return: 0 -> 512 (hold standby) -> 768 (hold standby) -> 896 (return primary!).
+    for expected in [(512u64, id6), (768u64, id6), (896u64, id4)] {
+        alive.apply_signal(HealthSignal::ProbeSuccess(
+            id4,
+            ProbeDomain::Tcp,
+            IpVersion::V4,
+            Duration::from_millis(20),
+        ));
+        assert_eq!(alive.vitality_for(id4, ProbeDomain::Tcp, IpVersion::V4), expected.0);
+        assert_eq!(
+            manager.select_node_for_domain("proxy", ProbeDomain::Tcp, IpVersion::V4).map(|n| n.id),
+            Some(expected.1)
+        );
+    }
+
+    // 4. Dual-carrier blackout (both vitality == 0): first call claims 1 trial/s, immediate second fast-rejects.
+    alive.apply_signal(HealthSignal::ForceDown(id4, ProbeDomain::Tcp, IpVersion::V4));
+    alive.apply_signal(HealthSignal::ForceDown(id6, ProbeDomain::Tcp, IpVersion::V4));
+    let snap = alive.slot_liveness_snapshot(id4);
+    assert_eq!(snap[0].2, false);
+    assert_eq!(snap[0].3, 0);
+    assert!(alive.try_claim_blackout_trial(id4, ProbeDomain::Tcp, IpVersion::V4));
+    assert!(!alive.try_claim_blackout_trial(id4, ProbeDomain::Tcp, IpVersion::V4));
+}

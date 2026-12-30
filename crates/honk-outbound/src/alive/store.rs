@@ -73,6 +73,14 @@ pub(super) struct PerProtocolState {
     pub(super) traffic_failures: u32,
     /// Timestamp of the last counted failure for high-tolerance debounce windowing.
     pub(super) last_failure_at: Option<Instant>,
+    /// Pulse-native vitality scalar `V ∈ [0, 1024]` (single source of truth under `high_tolerance: true`).
+    pub(super) vitality: u64,
+    /// Monotonic millisecond stamp of the last downward vitality contraction.
+    pub(super) last_down_ms: u64,
+    /// Monotonic millisecond stamp of the last upward vitality contraction.
+    pub(super) last_up_ms: u64,
+    /// Monotonic millisecond stamp of the last Kingman blackout pacing trial.
+    pub(super) last_blackout_trial_ms: u64,
     /// Confirmed TCP traffic down edge from the routed outcome owner; zero otherwise.
     pub(super) route_down_at: u64,
     pub(super) traffic_episodes: EpisodeFence,
@@ -91,6 +99,9 @@ impl PerProtocolState {
         self.consecutive_successes = 0;
         self.traffic_failures = 0;
         self.last_failure_at = None;
+        self.vitality = super::pulse_core::PULSE_MAX;
+        self.last_down_ms = 0;
+        self.last_up_ms = 0;
         self.route_down_at = 0;
         self.stopped = false;
         self.cooldown_until = Instant::now();
@@ -101,6 +112,7 @@ impl PerProtocolState {
             && self.consecutive_failures == 0
             && self.consecutive_successes == 0
             && self.traffic_failures == 0
+            && self.vitality >= super::pulse_core::PULSE_MAX
             && !self.stopped
     }
 
@@ -111,6 +123,10 @@ impl PerProtocolState {
             consecutive_successes: 0,
             traffic_failures: 0,
             last_failure_at: None,
+            vitality: super::pulse_core::PULSE_MAX,
+            last_down_ms: 0,
+            last_up_ms: 0,
+            last_blackout_trial_ms: 0,
             route_down_at: 0,
             traffic_episodes: EpisodeFence::default(),
             cooldown_until: Instant::now(),

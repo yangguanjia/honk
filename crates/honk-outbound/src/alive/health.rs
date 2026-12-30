@@ -151,7 +151,11 @@ impl AliveDialerSet {
         {
             cb(node_id, outbound, domain as u32, ipver as u32, alive);
         }
-        if !alive && should_notify() && !self.udp_sibling_explicitly_alive(node_id, domain) {
+        if !alive
+            && should_notify()
+            && !self.udp_sibling_explicitly_alive(node_id, domain)
+            && !(self.high_tolerance() && self.sibling_family_alive(node_id, domain, ipver))
+        {
             let cb = self.death_callback.read().clone();
             if let Some(cb) = cb
                 && should_notify()
@@ -159,6 +163,12 @@ impl AliveDialerSet {
                 cb(node_id, &name);
             }
         }
+    }
+
+    /// True if the sibling IP family (`V4` ↔ `V6`) for the same `(node_id, domain)` is still alive.
+    /// Prevents a single-family blip (e.g. V6) from firing node-wide `death_callback` pool purges.
+    fn sibling_family_alive(&self, node_id: Uuid, domain: ProbeDomain, ipver: IpVersion) -> bool {
+        self.store.is_alive_for(node_id, domain, ipver.other())
     }
 
     /// Whether the sibling UDP domain (the one that did not just die) has
@@ -293,20 +303,38 @@ impl AliveDialerSet {
     ) -> ProbeChange {
         let idx = alive_index(domain, ipver);
         let ht = self.high_tolerance();
+        let now_ms = self.now_ms().max(super::pulse_core::PULSE_REFRACTORY_MS);
         let (revived, alive, first) = self.store.with_node_state(node_id, |node| {
             let e = &mut node[idx];
             let was = e.alive;
-            if !was {
-                e.consecutive_successes += 1;
-            }
-            if was || health_core::should_revive(ht, e.consecutive_successes) {
-                e.reset_on_success();
-            } else {
+            if ht {
+                e.vitality = super::pulse_core::pulse_up(e.vitality);
+                e.last_up_ms = now_ms;
+                e.alive = true;
                 e.consecutive_failures = 0;
+                e.consecutive_successes = 0;
                 e.traffic_failures = 0;
                 e.last_failure_at = None;
+                e.route_down_at = 0;
+                e.stopped = false;
                 e.cooldown_until = Instant::now();
-                tracing::debug!(%node_id, ?domain, ?ipver, successes = e.consecutive_successes, "Node recovery pending");
+                if !was {
+                    e.traffic_episodes
+                        .fence_recovery(crate::shared_error::next_episode());
+                }
+            } else {
+                if !was {
+                    e.consecutive_successes += 1;
+                }
+                if was || health_core::should_revive(ht, e.consecutive_successes) {
+                    e.reset_on_success();
+                } else {
+                    e.consecutive_failures = 0;
+                    e.traffic_failures = 0;
+                    e.last_failure_at = None;
+                    e.cooldown_until = Instant::now();
+                    tracing::debug!(%node_id, ?domain, ?ipver, successes = e.consecutive_successes, "Node recovery pending");
+                }
             }
             (!was && e.alive, e.alive, node.record_sample(idx))
         });
@@ -365,11 +393,26 @@ impl AliveDialerSet {
             if episode.is_some_and(|id| !e.traffic_episodes.accept(id)) {
                 return None;
             }
-            // Grace suppresses liveness penalties, not the first real dial's ranking evidence.
+            // Grace suppresses hard-death liveness penalties, not the first real dial's
+            // ranking evidence. Under `high_tolerance: true`, still contract vitality via
+            // `pulse_core` so a dead primary can fail over to healthy standby in 6s at boot
+            // while preserving grace-period `alive == true` immunity.
             if grace {
+                if ht {
+                    let now_ms = self.now_ms().max(super::pulse_core::PULSE_REFRACTORY_MS);
+                    if super::pulse_core::refractory_ready(
+                        now_ms,
+                        e.last_down_ms,
+                        super::pulse_core::PULSE_REFRACTORY_MS,
+                    ) {
+                        e.vitality = super::pulse_core::pulse_down(e.vitality);
+                        e.last_down_ms = now_ms;
+                    }
+                }
                 return Some((false, node.record_sample(idx)));
             }
             let now = Instant::now();
+            let now_ms = self.now_ms().max(super::pulse_core::PULSE_REFRACTORY_MS);
             let elapsed_ms = e.last_failure_at.map_or(u64::MAX, |last| {
                 now.saturating_duration_since(last)
                     .as_millis()
@@ -377,7 +420,53 @@ impl AliveDialerSet {
             });
             let was = e.alive;
             e.consecutive_successes = 0;
-            if force {
+            if ht {
+                if force {
+                    e.consecutive_failures = threshold;
+                    e.traffic_failures = threshold;
+                    e.last_failure_at = Some(now);
+                    e.vitality = 0;
+                    e.last_down_ms = now_ms;
+                    e.alive = false;
+                } else {
+                    if e.last_failure_at.is_none()
+                        || super::pulse_core::refractory_ready(
+                            now_ms,
+                            e.last_down_ms,
+                            super::pulse_core::PULSE_REFRACTORY_MS,
+                        )
+                    {
+                        e.vitality = super::pulse_core::pulse_down(e.vitality);
+                        e.last_down_ms = now_ms;
+                    }
+                    if is_traffic {
+                        let next_failures =
+                            health_core::next_failure_count(ht, e.traffic_failures, elapsed_ms);
+                        if next_failures != e.traffic_failures {
+                            e.traffic_failures = next_failures;
+                            e.last_failure_at = Some(now);
+                        }
+                        if health_core::should_mark_dead(e.traffic_failures, threshold) {
+                            e.alive = false;
+                        }
+                    } else {
+                        let next_failures =
+                            health_core::next_failure_count(ht, e.consecutive_failures, elapsed_ms);
+                        if next_failures != e.consecutive_failures {
+                            e.consecutive_failures = next_failures;
+                            e.last_failure_at = Some(now);
+                        }
+                        e.cooldown_until =
+                            now + self.effective_probe_backoff(e.consecutive_failures);
+                        if health_core::should_mark_dead(e.consecutive_failures, threshold) {
+                            e.alive = false;
+                        }
+                    }
+                    if e.vitality == 0 {
+                        e.alive = false;
+                    }
+                }
+            } else if force {
                 e.consecutive_failures = threshold;
                 e.traffic_failures = threshold;
                 e.last_failure_at = Some(now);
@@ -388,20 +477,6 @@ impl AliveDialerSet {
                 if next_failures != e.traffic_failures {
                     e.traffic_failures = next_failures;
                     e.last_failure_at = Some(now);
-                } else if super::observability_core::should_emit_ht_log(
-                    ht,
-                    super::observability_core::LOG_LEVEL_TRACE,
-                    super::observability_core::LOG_LEVEL_TRACE,
-                    false,
-                    elapsed_ms,
-                    1_000,
-                ) {
-                    tracing::trace!(
-                        %node_id,
-                        elapsed_ms,
-                        traffic_failures = e.traffic_failures,
-                        "high_tolerance 5s debounce absorbed burst traffic failure"
-                    );
                 }
                 if health_core::should_mark_dead(e.traffic_failures, threshold) {
                     e.alive = false;
@@ -416,21 +491,6 @@ impl AliveDialerSet {
                 e.cooldown_until = now + self.effective_probe_backoff(e.consecutive_failures);
                 if health_core::should_stop_probing(ht, e.consecutive_failures) {
                     e.stopped = true;
-                } else if e.consecutive_failures >= 10
-                    && super::observability_core::should_emit_ht_log(
-                        ht,
-                        super::observability_core::LOG_LEVEL_WARN,
-                        super::observability_core::LOG_LEVEL_TRACE,
-                        false,
-                        elapsed_ms,
-                        5_000,
-                    )
-                {
-                    tracing::warn!(
-                        %node_id,
-                        consecutive_failures = e.consecutive_failures,
-                        "high_tolerance suppressed permanent probe stop; continuing bounded probing"
-                    );
                 }
                 if health_core::should_mark_dead(e.consecutive_failures, threshold) {
                     e.alive = false;
@@ -499,13 +559,39 @@ impl AliveDialerSet {
         {
             return None;
         }
+        let ht = self.high_tolerance();
+        let now_ms = self.now_ms().max(super::pulse_core::PULSE_REFRACTORY_MS);
         let was_alive = self.store.with_node_state(node_id, |node| {
             if domain == ProbeDomain::Tcp {
                 node.record_sample(idx);
             }
             let e = &mut node[idx];
             let was = e.alive;
-            e.reset_on_success();
+            if ht {
+                if super::pulse_core::refractory_ready(
+                    now_ms,
+                    e.last_up_ms,
+                    super::pulse_core::PULSE_REFRACTORY_MS,
+                ) || !was
+                {
+                    e.vitality = super::pulse_core::pulse_up(e.vitality);
+                    e.last_up_ms = now_ms;
+                }
+                if !was {
+                    e.traffic_episodes
+                        .fence_recovery(crate::shared_error::next_episode());
+                }
+                e.alive = true;
+                e.consecutive_failures = 0;
+                e.consecutive_successes = 0;
+                e.traffic_failures = 0;
+                e.last_failure_at = None;
+                e.route_down_at = 0;
+                e.stopped = false;
+                e.cooldown_until = Instant::now();
+            } else {
+                e.reset_on_success();
+            }
             was
         });
         (!was_alive).then_some(move || self.push_ebpf(node_id, domain, ipver, true))
@@ -534,7 +620,17 @@ impl AliveDialerSet {
     }
 
     pub fn notify_check_dns_udp(&self, node_id: Uuid) {
-        self.notify_emergency_probe(&self.last_emergency_udp, node_id);
+        let now = Instant::now();
+        let mut last = self.last_emergency_udp.lock();
+        if last
+            .get(&node_id)
+            .is_some_and(|prev| now.duration_since(*prev) < EMERGENCY_PROBE_COOLDOWN)
+        {
+            return;
+        }
+        last.insert(node_id, now);
+        drop(last);
+        self.trigger_udp_probe(node_id);
     }
 
     /// Whether the node carries pending failure strikes in this domain (kept for frozen `clash_api`).

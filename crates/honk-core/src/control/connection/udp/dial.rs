@@ -100,6 +100,11 @@ impl ControlPlaneHandle {
                 None
             };
             let configured_chain = target.route().is_none() && node.chain_hops().is_some();
+            let dst_ipver = if original_dst.is_ipv4() {
+                IpVersion::V4
+            } else {
+                IpVersion::V6
+            };
             let evidence = if !standalone_udp_target(target) {
                 Some(
                     UdpTrafficEvidence::capture_route(
@@ -118,7 +123,7 @@ impl ControlPlaneHandle {
                     selection_manager,
                     runtime_generation,
                     node.id,
-                    scheduler_ipver,
+                    dst_ipver,
                 )
             }
             .map(Arc::new);
@@ -333,12 +338,17 @@ impl ControlPlaneHandle {
                 if standalone_udp_target(target)
                     && let Some(owner) = target.failure_owner(error)
                 {
+                    let dst_ipver = if original_dst.is_ipv4() {
+                        IpVersion::V4
+                    } else {
+                        IpVersion::V6
+                    };
                     report_dial_failure_origin_if_current(
                         runtime_generation,
                         &self.alive_set,
                         owner,
                         ProbeDomain::DataUdp,
-                        scheduler_ipver,
+                        dst_ipver,
                         error,
                     );
                 }

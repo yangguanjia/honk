@@ -72,6 +72,41 @@ pub fn select_dns_check_target(
     Ok(first_domain)
 }
 
+/// Select independent IPv4 (`[0]`) and IPv6 (`[1]`) DNS check targets without DNS I/O.
+///
+/// Within each address family, the first IP literal of that family wins (avoiding
+/// local DNS poisoning for check domains like `dns.google`). If a family has no
+/// literal in `values`, it falls back to the first domain entry when no literal of
+/// the other family already covers that slot; if `values` has literals for only one
+/// family and also a domain, the missing family remains `None` unless no literal
+/// exists at all — wait: if `values` has `["dns.google:53", "8.8.8.8", "2001:4860:4860::8888"]`,
+/// both `[0]` and `[1]` lock onto the respective IP literals with zero DNS I/O.
+pub fn select_dns_check_targets_by_family(
+    values: &[String],
+) -> Result<[Option<DnsCheckTarget<'_>>; 2], InvalidCheckTarget> {
+    let mut v4_literal = None;
+    let mut v6_literal = None;
+    let mut first_domain = None;
+    for value in values.iter().filter(|value| !value.trim().is_empty()) {
+        match decode_dns_check_target(value)? {
+            target @ DnsCheckTarget::Literal(addr) if addr.is_ipv4() => {
+                v4_literal.get_or_insert(target);
+            }
+            target @ DnsCheckTarget::Literal(_) => {
+                v6_literal.get_or_insert(target);
+            }
+            target @ DnsCheckTarget::Domain { .. } => {
+                first_domain.get_or_insert(target);
+            }
+        }
+    }
+    if v4_literal.is_some() || v6_literal.is_some() {
+        Ok([v4_literal, v6_literal])
+    } else {
+        Ok([first_domain, None])
+    }
+}
+
 pub(crate) fn validate_dns_check_targets(
     values: &[String],
 ) -> Result<(), crate::error::DetailedConfigError> {
@@ -197,4 +232,58 @@ pub fn valid_syslog_header_field(value: &str, max_bytes: usize) -> bool {
     !value.is_empty()
         && value.len() <= max_bytes
         && value.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn select_dns_check_targets_by_family_picks_dual_stack_literals() {
+        let values = vec![
+            "dns.google:53".to_string(),
+            "8.8.8.8".to_string(),
+            "2001:4860:4860::8888".to_string(),
+        ];
+        let [v4, v6] = select_dns_check_targets_by_family(&values).unwrap();
+        assert_eq!(
+            v4,
+            Some(DnsCheckTarget::Literal(SocketAddr::new(
+                Ipv4Addr::new(8, 8, 8, 8).into(),
+                53
+            )))
+        );
+        assert_eq!(
+            v6,
+            Some(DnsCheckTarget::Literal(SocketAddr::new(
+                "2001:4860:4860::8888".parse::<Ipv6Addr>().unwrap().into(),
+                53
+            )))
+        );
+    }
+
+    #[test]
+    fn select_dns_check_targets_by_family_handles_single_family_and_domain_only() {
+        let v4_only = vec!["8.8.8.8".to_string()];
+        let [v4, v6] = select_dns_check_targets_by_family(&v4_only).unwrap();
+        assert!(matches!(v4, Some(DnsCheckTarget::Literal(a)) if a.is_ipv4()));
+        assert!(v6.is_none());
+
+        let v6_only = vec!["[2001:4860:4860::8888]:5353".to_string()];
+        let [v4, v6] = select_dns_check_targets_by_family(&v6_only).unwrap();
+        assert!(v4.is_none());
+        assert!(matches!(v6, Some(DnsCheckTarget::Literal(a)) if a.is_ipv6() && a.port() == 5353));
+
+        let domain_only = vec!["dns.google:53".to_string()];
+        let [v4, v6] = select_dns_check_targets_by_family(&domain_only).unwrap();
+        assert_eq!(
+            v4,
+            Some(DnsCheckTarget::Domain {
+                host: "dns.google",
+                port: 53
+            })
+        );
+        assert!(v6.is_none());
+    }
 }

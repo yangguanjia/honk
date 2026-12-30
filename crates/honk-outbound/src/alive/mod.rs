@@ -5,6 +5,7 @@ mod health;
 pub mod health_core;
 pub mod latencies;
 pub mod observability_core;
+pub mod pulse_core;
 mod observations;
 mod probe;
 pub(crate) mod route_health;
@@ -61,6 +62,19 @@ impl IpVersion {
     pub const fn count() -> usize {
         2
     }
+
+    #[inline]
+    pub const fn slot(self) -> usize {
+        self as usize
+    }
+
+    #[inline]
+    pub const fn other(self) -> Self {
+        match self {
+            Self::V4 => Self::V6,
+            Self::V6 => Self::V4,
+        }
+    }
 }
 
 pub const ALIVE_STATES_PER_NODE: usize = ProbeDomain::count() * IpVersion::count();
@@ -68,6 +82,7 @@ pub const ALIVE_STATES_PER_NODE: usize = ProbeDomain::count() * IpVersion::count
 #[cfg(test)]
 const MAX_PROBE_BACKOFF_FAILURES: u32 = health_core::DEFAULT_MAX_PROBE_BACKOFF_FAILURES;
 /// Consecutive probe successes required to revive a dead node (prevents transient SYN flaps).
+#[cfg(test)]
 const RECOVERY_SUCCESSES_NEEDED: u32 = 2;
 /// Startup grace window during which non-forced failures do not count toward node death.
 pub(crate) const GRACE_PERIOD: Duration = Duration::from_secs(60);
@@ -120,13 +135,21 @@ pub trait HttpProber: Send + Sync {
 pub type HttpProberRef = Arc<dyn HttpProber>;
 
 /// Outcome of one node UDP health probe: independent DNS and data-path signals.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct UdpProbeOutcome {
     pub dns: Option<anyhow::Result<Duration>>,
+    /// Independent IPv6 DNS probe outcome when dual-stack UDP DNS targets are configured.
+    pub dns_v6: Option<anyhow::Result<Duration>>,
     pub data_path: Option<anyhow::Result<Duration>>,
     /// Qualified DNS and data measurements captured before legacy family fanout.
     pub observations: [Option<HealthObservation>; 2],
+    /// Qualified IPv6 DNS observation when dual-stack UDP DNS probing ran.
+    pub dns_v6_observation: Option<HealthObservation>,
 }
+
+pub(super) const TRIGGER_MASK_TCP: u8 = 1 << 0;
+pub(super) const TRIGGER_MASK_UDP: u8 = 1 << 1;
+pub(super) const TRIGGER_MASK_CUSTOM_URLS: u8 = 1 << 2;
 
 /// Explicit UDP probe domains requested for a single UDP probe invocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,12 +256,13 @@ pub struct AliveDialerSet {
     base_cooldown: Duration,
     max_cooldown: Duration,
     high_tolerance: AtomicBool,
-    /// Bounded node-deduplicated emergency probe queue; value records custom-URL coalescing.
+    /// Bounded node-deduplicated emergency probe queue; value is a `TRIGGER_MASK_*` bitfield.
     trigger_tx: tokio::sync::mpsc::Sender<Uuid>,
     trigger_rx: Mutex<Option<tokio::sync::mpsc::Receiver<Uuid>>>,
-    trigger_pending: Mutex<HashMap<Uuid, bool>>,
+    trigger_pending: Mutex<HashMap<Uuid, u8>>,
     health_control: Mutex<runner::HealthControl>,
     health_mode: tokio::sync::watch::Sender<runner::HealthMode>,
+    network_probe_epoch: tokio::sync::watch::Sender<u64>,
     auto_probe_enabled: tokio::sync::watch::Sender<bool>,
     auto_resolver_tasks: Mutex<Option<Arc<crate::runtime::TaskOwner>>>,
     health_changed: Arc<tokio::sync::Notify>,
@@ -251,6 +275,7 @@ pub struct AliveDialerSet {
     check_url: RwLock<String>,
     direct_check_addr: RwLock<String>,
     check_url_ips: RwLock<Vec<SocketAddr>>,
+    check_url_provisional: AtomicBool,
     udp_prober: RwLock<Option<UdpProberRef>>,
     raw_probe_observer: RwLock<Option<RawProbeFactory>>,
     node_registered_at: RwLock<HashMap<Uuid, Instant>>,
@@ -334,6 +359,7 @@ impl AliveDialerSet {
             trigger_pending: Mutex::new(HashMap::new()),
             health_control: Mutex::new(runner::HealthControl::default()),
             health_mode,
+            network_probe_epoch: tokio::sync::watch::channel(0u64).0,
             auto_probe_enabled: tokio::sync::watch::channel(true).0,
             auto_resolver_tasks: Mutex::default(),
             health_changed: Arc::new(tokio::sync::Notify::new()),
@@ -346,6 +372,7 @@ impl AliveDialerSet {
             check_url: RwLock::new(String::new()),
             direct_check_addr: RwLock::new(DEFAULT_DIRECT_CHECK_ADDR.to_string()),
             check_url_ips: RwLock::new(Vec::new()),
+            check_url_provisional: AtomicBool::new(false),
             udp_prober: RwLock::new(None),
             raw_probe_observer: RwLock::new(None),
             node_registered_at: RwLock::new(HashMap::new()),
@@ -377,14 +404,99 @@ impl AliveDialerSet {
         Arc::downgrade(&self.health_changed)
     }
 
+    /// Monotonic milliseconds elapsed since this `AliveDialerSet` was created.
+    #[inline]
+    pub(crate) fn now_ms(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Current pulse-native vitality `V ∈ [0, 1024]` for `(node_id, domain, ipver)`.
+    /// Unknown or builtin nodes default to `PULSE_MAX` (`1024`).
+    pub fn vitality_for(&self, node_id: Uuid, domain: ProbeDomain, ipver: IpVersion) -> u64 {
+        if matches!(
+            node_id,
+            honk_config::config::DIRECT_NODE_ID | honk_config::config::BLOCK_NODE_ID
+        ) {
+            return pulse_core::PULSE_MAX;
+        }
+        let idx = alive_index(domain, ipver);
+        self.store
+            .states
+            .read()
+            .get(&node_id)
+            .map_or(pulse_core::PULSE_MAX, |node| node.protocols[idx].vitality)
+    }
+
+    /// Atomically claim a Kingman blackout trial permit (`<= 1` trial per `PULSE_REFRACTORY_MS`)
+    /// for `(node_id, domain, ipver)`.
+    pub fn try_claim_blackout_trial(
+        &self,
+        node_id: Uuid,
+        domain: ProbeDomain,
+        ipver: IpVersion,
+    ) -> bool {
+        let now_ms = self.now_ms().max(pulse_core::PULSE_REFRACTORY_MS);
+        let idx = alive_index(domain, ipver);
+        let mut states = self.store.states.write();
+        let node = states.entry(node_id).or_insert_with(store::fresh_states);
+        let entry = &mut node.protocols[idx];
+        if pulse_core::refractory_ready(
+            now_ms,
+            entry.last_blackout_trial_ms,
+            pulse_core::PULSE_REFRACTORY_MS,
+        ) {
+            entry.last_blackout_trial_ms = now_ms;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Authoritative 6-slot liveness & vitality snapshot from `HealthStore::states`.
+    pub fn slot_liveness_snapshot(
+        &self,
+        node_id: Uuid,
+    ) -> [(ProbeDomain, IpVersion, bool, u64, u32, u32); ALIVE_STATES_PER_NODE] {
+        const SLOTS: [(ProbeDomain, IpVersion); ALIVE_STATES_PER_NODE] = [
+            (ProbeDomain::Tcp, IpVersion::V4),
+            (ProbeDomain::Tcp, IpVersion::V6),
+            (ProbeDomain::DnsUdp, IpVersion::V4),
+            (ProbeDomain::DnsUdp, IpVersion::V6),
+            (ProbeDomain::DataUdp, IpVersion::V4),
+            (ProbeDomain::DataUdp, IpVersion::V6),
+        ];
+        let states = self.store.states.read();
+        let node = states.get(&node_id);
+        std::array::from_fn(|i| {
+            let (domain, ipver) = SLOTS[i];
+            match node {
+                Some(n) => {
+                    let s = &n.protocols[alive_index(domain, ipver)];
+                    (
+                        domain,
+                        ipver,
+                        s.alive,
+                        s.vitality,
+                        s.consecutive_failures,
+                        s.traffic_failures,
+                    )
+                }
+                None => (domain, ipver, true, pulse_core::PULSE_MAX, 0, 0),
+            }
+        })
+    }
+
     pub(super) fn has_recovery_work(&self) -> bool {
+        let ht = self.high_tolerance();
         let has_dead_node = {
             let registered = self.registered.read();
             let states = self.store.states.read();
             registered.nodes.keys().any(|id| {
-                states
-                    .get(id)
-                    .is_some_and(|node| node.protocols.iter().any(|p| !p.alive))
+                states.get(id).is_some_and(|node| {
+                    node.protocols.iter().any(|p| {
+                        !p.alive || (ht && p.vitality < pulse_core::PULSE_RECOVERY_THRESHOLD)
+                    })
+                })
             })
         };
         has_dead_node
@@ -520,16 +632,51 @@ impl AliveDialerSet {
         let check_url = self.check_url.read().clone();
         if let Ok(target) = honk_config::check::decode_health_http_target(&check_url) {
             let port = target.port();
-            let ips = match self.resolve_host_in(target.host(), port, cancel).await {
-                Ok(addrs) => Self::merge_check_addrs(addrs, &check_url, port),
-                Err(_) => {
-                    *self.check_url_ips.write() =
-                        Self::merge_check_addrs(Vec::new(), &check_url, port);
-                    return;
+            match self.resolve_host_in(target.host(), port, cancel).await {
+                Ok(addrs) if !addrs.is_empty() => {
+                    let ips = Self::merge_check_addrs(addrs, &check_url, port);
+                    if !ips.is_empty() {
+                        *self.check_url_ips.write() = ips;
+                        self.check_url_provisional.store(false, Ordering::Release);
+                    }
                 }
-            };
-            if !ips.is_empty() {
-                *self.check_url_ips.write() = ips;
+                Ok(_) | Err(_) => {
+                    // Split-horizon-safe 4-Tier bootstrap hierarchy:
+                    // Tier 1 (Literals): operator-configured literal anchors always apply.
+                    let literals = Self::merge_check_addrs(Vec::new(), &check_url, port);
+                    if !literals.is_empty() {
+                        *self.check_url_ips.write() = literals;
+                        self.check_url_provisional.store(false, Ordering::Release);
+                        return;
+                    }
+                    // Tier 3 (KeepPrev): never wipe an already-populated cache on transient
+                    // DNS error, Policy refusal, or NetworkEpoch churn when no literals exist.
+                    if !self.check_url_ips.read().is_empty() {
+                        return;
+                    }
+                    // Tier 4 (Cold-start break-glass): ONLY when cache AND literals are both
+                    // empty, seed provisionally via direct bootstrap::resolve so proxy probes
+                    // can run; upgraded to clean proxied ResolveHook answers on the next tick.
+                    if let Some(Ok(raw_ips)) = cancel
+                        .run(cancel.scope_resolution(async {
+                            crate::bootstrap::resolve(target.host())
+                                .await
+                                .map_err(anyhow::Error::from)
+                        }))
+                        .await
+                        && !raw_ips.is_empty()
+                    {
+                        let seeded: Vec<SocketAddr> = raw_ips
+                            .into_iter()
+                            .map(|ip| SocketAddr::new(ip, port))
+                            .collect();
+                        let ips = Self::merge_check_addrs(seeded, &check_url, port);
+                        if !ips.is_empty() {
+                            *self.check_url_ips.write() = ips;
+                            self.check_url_provisional.store(true, Ordering::Release);
+                        }
+                    }
+                }
             }
         }
     }
@@ -728,8 +875,15 @@ impl AliveDialerSet {
     /// fail-closed until a fresh probe succeeds, but let that verified
     /// success satisfy the recovery hysteresis immediately.
     pub fn notify_network_change(&self) {
+        // Epoch fence: cancel all in-flight pre-flap probes atomically before
+        // resetting cooldowns and scheduling fresh post-flap probes.
+        self.network_probe_epoch
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        self.advance_probe_epoch();
         let node_ids: Vec<Uuid> = self.registered.read().nodes.keys().copied().collect();
         let now = Instant::now();
+        let revive_target = health_core::recovery_successes_needed(self.high_tolerance())
+            .saturating_sub(1);
         {
             let mut states = self.store.states.write();
             for node_id in &node_ids {
@@ -739,7 +893,7 @@ impl AliveDialerSet {
                 for state in &mut protocol_states.protocols {
                     state.cooldown_until = now;
                     if !state.alive {
-                        state.consecutive_successes = RECOVERY_SUCCESSES_NEEDED - 1;
+                        state.consecutive_successes = revive_target;
                     }
                 }
             }
@@ -750,7 +904,7 @@ impl AliveDialerSet {
             for ((_, url), state) in url_states.iter_mut() {
                 state.cooldown_until = now;
                 if !state.alive {
-                    state.consecutive_successes = RECOVERY_SUCCESSES_NEEDED - 1;
+                    state.consecutive_successes = revive_target;
                     dead_urls.insert(url.clone());
                 }
             }
@@ -758,8 +912,9 @@ impl AliveDialerSet {
         for node_id in node_ids {
             if !self.is_probe_suspended(node_id)
                 || self.needs_idle_recovery(node_id, ProbeDomain::Tcp)
+                || self.needs_idle_recovery(node_id, ProbeDomain::DataUdp)
             {
-                self.trigger_probe_node_only(node_id);
+                self.trigger_probe_tcp_udp_only(node_id);
             }
         }
         for (group, url) in self.group_check_urls() {
@@ -790,24 +945,32 @@ impl AliveDialerSet {
     }
 
     pub fn trigger_probe(&self, node_id: Uuid) {
-        self.enqueue_trigger_probe(node_id, true);
+        self.enqueue_trigger_probe(node_id, TRIGGER_MASK_TCP | TRIGGER_MASK_CUSTOM_URLS);
+    }
+
+    pub fn trigger_udp_probe(&self, node_id: Uuid) {
+        self.enqueue_trigger_probe(node_id, TRIGGER_MASK_UDP);
     }
 
     pub(super) fn trigger_probe_node_only(&self, node_id: Uuid) {
-        self.enqueue_trigger_probe(node_id, false);
+        self.enqueue_trigger_probe(node_id, TRIGGER_MASK_TCP);
     }
 
-    fn enqueue_trigger_probe(&self, node_id: Uuid, probe_custom_urls: bool) {
+    pub(super) fn trigger_probe_tcp_udp_only(&self, node_id: Uuid) {
+        self.enqueue_trigger_probe(node_id, TRIGGER_MASK_TCP | TRIGGER_MASK_UDP);
+    }
+
+    fn enqueue_trigger_probe(&self, node_id: Uuid, mask: u8) {
         let _control = self.health_control.lock();
         if *self.health_mode.borrow() != runner::HealthMode::Running {
             return;
         }
         let mut pending = self.trigger_pending.lock();
         if let Some(existing) = pending.get_mut(&node_id) {
-            *existing |= probe_custom_urls;
+            *existing |= mask;
             return;
         }
-        pending.insert(node_id, probe_custom_urls);
+        pending.insert(node_id, mask);
         if self.trigger_tx.try_send(node_id).is_err() {
             // Queue saturation drops this request (a later traffic failure or
             // periodic sweep retries it), and releases its dedup reservation.
@@ -815,11 +978,24 @@ impl AliveDialerSet {
         }
     }
 
+    pub(super) fn take_trigger_mask(&self, node_id: Uuid) -> u8 {
+        self.trigger_pending
+            .lock()
+            .get_mut(&node_id)
+            .map(|mask| std::mem::replace(mask, 0))
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
     pub(super) fn take_trigger_custom_urls(&self, node_id: Uuid) -> bool {
         self.trigger_pending
             .lock()
             .get_mut(&node_id)
-            .map(|flag| std::mem::replace(flag, false))
+            .map(|mask| {
+                let had = (*mask & TRIGGER_MASK_CUSTOM_URLS) != 0;
+                *mask &= !TRIGGER_MASK_CUSTOM_URLS;
+                had
+            })
             .unwrap_or(false)
     }
 

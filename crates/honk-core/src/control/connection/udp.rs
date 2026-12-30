@@ -943,7 +943,7 @@ impl ControlPlaneHandle {
                     relay_addr,
                     target_is_domain,
                     health_id,
-                    scheduler_ipver,
+                    requested_ipver,
                     score_reporter,
                 );
                 endpoint.record_pending_reply_peer(relay_addr);
@@ -951,7 +951,7 @@ impl ControlPlaneHandle {
             }
             #[cfg(packet_datapath)]
             CommittedEndpointTransport::Direct(socket) => {
-                UdpEndpoint::new_direct(socket, health_id, scheduler_ipver, score_reporter)
+                UdpEndpoint::new_direct(socket, health_id, requested_ipver, score_reporter)
             }
             CommittedEndpointTransport::Source(attachment) => UdpEndpoint::new_source_scored(
                 attachment,
@@ -960,7 +960,7 @@ impl ControlPlaneHandle {
                 Arc::clone(&reply_socket),
                 outbound_tracker.clone(),
                 health_id,
-                scheduler_ipver,
+                requested_ipver,
                 score_reporter,
             ),
         };

@@ -119,6 +119,40 @@ enum ProviderId {
 }
 
 #[derive(serde::Serialize)]
+struct SlotLivenessRow {
+    domain: &'static str,
+    ip_version: &'static str,
+    alive: bool,
+    vitality: u64,
+    consecutive_failures: u32,
+    traffic_failures: u32,
+}
+
+fn node_liveness(alive: &AliveDialerSet, node_id: Uuid) -> Vec<SlotLivenessRow> {
+    alive
+        .slot_liveness_snapshot(node_id)
+        .into_iter()
+        .map(
+            |(domain, ipver, is_alive, vitality, consecutive_failures, traffic_failures)| {
+                let domain_str = match domain {
+                    honk_outbound::alive::ProbeDomain::Tcp => "tcp",
+                    honk_outbound::alive::ProbeDomain::DnsUdp => "dns_udp",
+                    honk_outbound::alive::ProbeDomain::DataUdp => "data_udp",
+                };
+                SlotLivenessRow {
+                    domain: domain_str,
+                    ip_version: crate::observe::flows::producer::ip_family(ipver),
+                    alive: is_alive,
+                    vitality,
+                    consecutive_failures,
+                    traffic_failures,
+                }
+            },
+        )
+        .collect()
+}
+
+#[derive(serde::Serialize)]
 struct NodeRow<'a> {
     id: Uuid,
     name: Cow<'a, str>,
@@ -132,6 +166,7 @@ struct NodeRow<'a> {
     provider_id: Option<ProviderId>,
     group_ids: Vec<&'a String>,
     health: Vec<Value>,
+    liveness: Vec<SlotLivenessRow>,
 }
 
 pub(super) fn is_inline_node(node: &honk_config::node::Node) -> bool {
@@ -165,6 +200,7 @@ fn node_row<'a>(
     node: &'a honk_config::node::Node,
     config: &'a Config,
     health: Vec<Value>,
+    liveness: Vec<SlotLivenessRow>,
     group_ids: Vec<&'a String>,
     secrets: &ListenerSecrets,
 ) -> NodeRow<'a> {
@@ -215,6 +251,7 @@ fn node_row<'a>(
             .or_else(|| is_inline_node(node).then_some(ProviderId::Inline("inline"))),
         group_ids,
         health,
+        liveness,
     }
 }
 
@@ -260,6 +297,7 @@ pub(super) fn node_value(
         node,
         config,
         node_health(alive, node_id, include_history),
+        node_liveness(alive, node_id),
         groups,
         secrets,
     ))
@@ -336,6 +374,7 @@ fn node_snapshot(
                 .into_iter()
                 .map(|(sample, averages)| health(sample, averages))
                 .collect(),
+            node_liveness(alive, node.id),
             group_ids,
             secrets,
         );

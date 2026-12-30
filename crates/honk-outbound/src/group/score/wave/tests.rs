@@ -73,6 +73,7 @@ impl UdpProber for Samples {
                 dns: Some(Ok(rtt)),
                 data_path: None,
                 observations: [None, None],
+                ..Default::default()
             }
         })
     }

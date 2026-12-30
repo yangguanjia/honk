@@ -1019,6 +1019,7 @@ impl UdpProber for MockUdpProber {
                 dns: r,
                 data_path,
                 observations: [None, None],
+                ..Default::default()
             }
         })
     }
@@ -1040,6 +1041,7 @@ impl UdpProber for PendingUdpProber {
                 dns: completed.map(|()| Err(anyhow::anyhow!("UDP probe timeout"))),
                 data_path: None,
                 observations: [None, None],
+                ..Default::default()
             }
         })
     }
@@ -1061,6 +1063,7 @@ impl UdpProber for RefusedUdpProber {
                 dns: Some(Err(refusal.into())),
                 data_path: Some(Err(refusal.into())),
                 observations: [None, None],
+                ..Default::default()
             }
         })
     }
@@ -1088,6 +1091,7 @@ impl UdpProber for DelayedUdpProber {
                     dns: None,
                     data_path: None,
                     observations: [None, None],
+                    ..Default::default()
                 };
             }
             UdpProbeOutcome {
@@ -1103,6 +1107,7 @@ impl UdpProber for DelayedUdpProber {
                     )),
                     None,
                 ],
+                ..Default::default()
             }
         })
     }
@@ -2605,6 +2610,7 @@ async fn native_udp_observations_precede_legacy_family_fanout() {
                             at,
                         )),
                     ],
+                    ..Default::default()
                 }
             })
         }
@@ -3540,6 +3546,7 @@ impl UdpProber for RecordingUdpProber {
                 dns: Some(Ok(Duration::from_millis(5))),
                 data_path: None,
                 observations: [None, None],
+                ..Default::default()
             }
         })
     }
@@ -4816,4 +4823,175 @@ fn high_tolerance_never_sets_stopped_even_after_100_probe_failures() {
         !state.stopped,
         "high_tolerance mode must NEVER set stopped=true even after 100 failures"
     );
+}
+
+#[tokio::test]
+async fn wave_b2_refresh_check_ips_keeps_prev_on_policy_refusal() {
+    let set = AliveDialerSet::new();
+    let seeded_ip: std::net::SocketAddr = "142.250.190.67:443".parse().unwrap();
+    *set.check_url.write() = "https://www.gstatic.com/generate_204".to_string();
+    *set.check_url_ips.write() = vec![seeded_ip];
+    set.set_resolver(Arc::new(|_, _| {
+        Box::pin(async { Err(crate::proxy::PacketRejection::Policy.into()) })
+    }));
+    set.refresh_check_ips().await;
+    assert_eq!(
+        *set.check_url_ips.read(),
+        vec![seeded_ip],
+        "KeepPrev must never wipe populated check_url_ips on Policy refusal"
+    );
+    assert!(!set.check_url_provisional.load(Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn wave_b2_network_change_cancels_inflight_probe_and_fences_result() {
+    let set = AliveDialerSet::new();
+    let node = id(292);
+    set.register_node(node, "node".into(), Some("127.0.0.1:1".into()));
+    set.node_registered_at.write().remove(&node);
+    let permit = set.acquire_health_probe().unwrap();
+    let cancel = permit.cancellation();
+    assert!(!cancel.is_cancelled());
+
+    set.notify_network_change();
+    assert!(
+        cancel.is_cancelled(),
+        "notify_network_change must cancel in-flight ProbeCancellation via network_probe_epoch"
+    );
+
+    // Late stale failure from pre-flap probe must be fenced out.
+    let reg = set.registered.read().nodes.get(&node).cloned();
+    set.apply_probe_result(
+        node,
+        reg.as_ref(),
+        ProbeDomain::Tcp,
+        IpVersion::V4,
+        None,
+        &cancel,
+    );
+    assert_eq!(
+        set.store()
+            .read_state(node, alive_index(ProbeDomain::Tcp, IpVersion::V4))
+            .consecutive_failures,
+        0,
+        "stale pre-flap failure must not mutate post-flap health state"
+    );
+}
+
+#[tokio::test]
+async fn wave_b2_dual_stack_udp_probe_keeps_v4_and_v6_orthogonal() {
+    struct DualStackUdpProber;
+    impl UdpProber for DualStackUdpProber {
+        fn probe_udp(
+            &self,
+            _node_id: Uuid,
+            _domains: UdpProbeDomains,
+            _timeout: Duration,
+            _cancel: ProbeCancellation,
+        ) -> Pin<Box<dyn Future<Output = UdpProbeOutcome> + Send + 'static>> {
+            Box::pin(async {
+                let at = std::time::SystemTime::now();
+                UdpProbeOutcome {
+                    dns: Some(Ok(Duration::from_millis(12))),
+                    dns_v6: Some(Err(anyhow::anyhow!("v6 udp unreachable"))),
+                    data_path: None,
+                    observations: [
+                        Some(HealthObservation::probe(
+                            ProbeDomain::DnsUdp,
+                            HealthMeasurement::DnsRoundTrip,
+                            IpVersion::V4,
+                            Some(Duration::from_millis(12)),
+                            at,
+                        )),
+                        None,
+                    ],
+                    dns_v6_observation: Some(HealthObservation::probe(
+                        ProbeDomain::DnsUdp,
+                        HealthMeasurement::DnsRoundTrip,
+                        IpVersion::V6,
+                        None,
+                        at,
+                    )),
+                }
+            })
+        }
+    }
+
+    let set = AliveDialerSet::new();
+    let node = id(293);
+    set.register_node(node, "dual".into(), Some("127.0.0.1:1".into()));
+    set.node_registered_at.write().remove(&node);
+    set.enable_health_history();
+    set.set_udp_probe(Arc::new(DualStackUdpProber));
+
+    for _ in 0..3 {
+        let ok = set.probe_node_udp(node, Duration::from_secs(1)).await;
+        assert!(ok, "V4 succeeded so overall probe returns true");
+    }
+    assert!(
+        set.store().is_alive_for(node, ProbeDomain::DnsUdp, IpVersion::V4),
+        "V4 DnsUdp must remain alive"
+    );
+    assert!(
+        !set.store().is_alive_for(node, ProbeDomain::DnsUdp, IpVersion::V6),
+        "V6 DnsUdp must be marked dead independently without V4->V6 fanout"
+    );
+    assert!(
+        set.store().is_alive_for(node, ProbeDomain::DataUdp, IpVersion::V4),
+        "V4 DataUdp must remain alive"
+    );
+    assert!(
+        !set.store().is_alive_for(node, ProbeDomain::DataUdp, IpVersion::V6),
+        "V6 DataUdp must be marked dead independently"
+    );
+    let obs = set.health_observations(node);
+    assert!(
+        obs.iter().any(|o| o.transport == HealthTransport::Udp
+            && o.purpose == HealthPurpose::Dns
+            && o.ip_version == IpVersion::V6),
+        "dns_v6_observation must be recorded in health_observations"
+    );
+}
+
+#[tokio::test]
+async fn wave_b2_trigger_udp_probe_runs_udp_prober() {
+    struct CountingUdpProber(Arc<std::sync::atomic::AtomicUsize>, Arc<tokio::sync::Notify>);
+    impl UdpProber for CountingUdpProber {
+        fn probe_udp(
+            &self,
+            _node_id: Uuid,
+            _domains: UdpProbeDomains,
+            _timeout: Duration,
+            _cancel: ProbeCancellation,
+        ) -> Pin<Box<dyn Future<Output = UdpProbeOutcome> + Send + 'static>> {
+            let hits = Arc::clone(&self.0);
+            let done = Arc::clone(&self.1);
+            Box::pin(async move {
+                hits.fetch_add(1, Ordering::Relaxed);
+                done.notify_one();
+                UdpProbeOutcome {
+                    dns: Some(Ok(Duration::from_millis(5))),
+                    ..Default::default()
+                }
+            })
+        }
+    }
+
+    let set = Arc::new(AliveDialerSet::new());
+    let node = id(294);
+    set.register_node(node, "udp-trig".into(), Some("127.0.0.1:1".into()));
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let done = Arc::new(tokio::sync::Notify::new());
+    set.set_udp_probe(Arc::new(CountingUdpProber(
+        Arc::clone(&hits),
+        Arc::clone(&done),
+    )));
+    let handle = set.spawn_health_check_loop(Duration::from_secs(3600), Duration::from_secs(2));
+    set.trigger_udp_probe(node);
+    tokio::time::timeout(Duration::from_secs(2), done.notified())
+        .await
+        .expect("trigger_udp_probe must invoke UdpProber");
+    assert!(hits.load(Ordering::Relaxed) >= 1);
+    set.shutdown_health_checks().await.unwrap();
+    handle.await.unwrap();
 }

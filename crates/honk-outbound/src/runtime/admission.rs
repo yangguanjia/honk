@@ -47,7 +47,7 @@ fn server_pin_name(host: &str) -> &str {
 #[derive(Clone)]
 struct DialAdmission {
     generation: Arc<tokio::sync::Semaphore>,
-    process: Arc<tokio::sync::Semaphore>,
+    process: Option<Arc<tokio::sync::Semaphore>>,
     endpoints: PinnedServers,
 }
 
@@ -55,7 +55,7 @@ impl DialAdmission {
     fn for_registry(registry: &OutboundRuntimeRegistry) -> Self {
         Self {
             generation: Arc::clone(&registry.dial_semaphore),
-            process: Arc::clone(&registry.dial_ceiling_semaphore),
+            process: Some(Arc::clone(&registry.dial_ceiling_semaphore)),
             endpoints: PinnedServers::default(),
         }
     }
@@ -63,7 +63,7 @@ impl DialAdmission {
     fn for_registry_critical(registry: &OutboundRuntimeRegistry) -> Self {
         Self {
             generation: Arc::clone(&registry.critical_dial_semaphore),
-            process: Arc::clone(&registry.dial_ceiling_semaphore),
+            process: None,
             endpoints: PinnedServers::default(),
         }
     }
@@ -74,12 +74,14 @@ impl DialAdmission {
 
     fn matches_registry(&self, registry: &OutboundRuntimeRegistry) -> bool {
         Arc::ptr_eq(&self.generation, &registry.dial_semaphore)
-            && Arc::ptr_eq(&self.process, &registry.dial_ceiling_semaphore)
+            && self
+                .process
+                .as_ref()
+                .is_some_and(|p| Arc::ptr_eq(p, &registry.dial_ceiling_semaphore))
     }
 
     fn matches_registry_critical(&self, registry: &OutboundRuntimeRegistry) -> bool {
-        Arc::ptr_eq(&self.generation, &registry.critical_dial_semaphore)
-            && Arc::ptr_eq(&self.process, &registry.dial_ceiling_semaphore)
+        Arc::ptr_eq(&self.generation, &registry.critical_dial_semaphore) && self.process.is_none()
     }
 
     async fn acquire(self) -> DialPermit {
@@ -87,10 +89,14 @@ impl DialAdmission {
             .acquire_owned()
             .await
             .expect("dial semaphore is never closed");
-        let process = Arc::clone(&self.process)
-            .acquire_owned()
-            .await
-            .expect("dial ceiling semaphore is never closed");
+        let process = match self.process {
+            Some(sem) => Some(
+                sem.acquire_owned()
+                    .await
+                    .expect("dial ceiling semaphore is never closed"),
+            ),
+            None => None,
+        };
         DialPermit {
             _generation: generation,
             _process: process,
@@ -102,9 +108,9 @@ static STANDALONE_DIAL_ADMISSION: LazyLock<DialAdmission> = LazyLock::new(|| Dia
     generation: Arc::new(tokio::sync::Semaphore::new(
         tokio::sync::Semaphore::MAX_PERMITS,
     )),
-    process: Arc::new(tokio::sync::Semaphore::new(
+    process: Some(Arc::new(tokio::sync::Semaphore::new(
         tokio::sync::Semaphore::MAX_PERMITS,
-    )),
+    ))),
     endpoints: PinnedServers::default(),
 });
 
@@ -228,7 +234,7 @@ tokio::task_local! {
 /// process descriptor partition.
 pub struct DialPermit {
     _generation: tokio::sync::OwnedSemaphorePermit,
-    _process: tokio::sync::OwnedSemaphorePermit,
+    _process: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 /// Captured logical operation state for spawned child work. Clones share
@@ -446,6 +452,12 @@ impl OutboundRuntimeRegistry {
     where
         F: Future,
     {
+        if crate::runtime::dial_budget_core::reserved_critical_dials(
+            u32::try_from(self.dial_limit).unwrap_or(u32::MAX),
+        ) == 0
+        {
+            return self.scope_dials(future).await;
+        }
         if DIAL_SCOPE
             .try_with(|scope| scope.admission.matches_registry_critical(self))
             .unwrap_or(false)

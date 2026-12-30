@@ -6,6 +6,42 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) 
 
 Entries live in [changes/](changes/) until release.
 
+## [0.1.0-beta.11] - 2026-12-30
+
+### Added
+
+- **Pulse-Native Vitality Core (`pulse_core.rs`, `#![forbid(unsafe_code)]`, `high_tolerance: true`)**:
+  - Pure, lock-free, allocation-free, float-free scalar control core (`V ∈ [0, 1024]`, 1000 ms monotonic refractory period, asymmetric bit-shift contraction `pulse_up(v) = (v + 1024) >> 1` and `pulse_down(v) = v - (v >> 3)`, Schmitt-trigger hysteresis `pulse_select` with `H = 512` failover / `δ = 128` return / 384-point anti-oscillation deadband, and Kingman-stable blackout pacing `in_blackout_pacing` for `max(V_p, V_s) < 256`).
+  - Calibrated via exact finite-state Markov stationary distribution under 50% symmetric packet loss (`E[V] = 819.5`, `Std[V] = 145.4`, spurious switch tail `0.85%`); absorbs 1–5s transient bursts without flapping, fails over decisively at ~6s on single-carrier outage, returns smoothly after 3 consecutive clean probes (`0 -> 512 -> 768 -> 896`), and paces sustained dual-carrier blackouts (`<= 1` trial/s, `< 1ms` fast-reject excess, instant 1-success exit `0 -> 512`).
+- **True Dual-Stack UDP DNS Health Probing (`honk-config/src/check.rs`, `probers.rs`, `alive/probe.rs`)**:
+  - Added `select_dns_check_targets_by_family` selecting both an IPv4 and an IPv6 target from `udp_check_dns` and probing both families concurrently via `tokio::join!`, eliminating single-IPv4 locking and V4-to-V6 fake fanout.
+- **Native API Authoritative Slot Liveness (`/api/v1/nodes`, `native_api/catalog.rs`)**:
+  - Added additive `liveness` 6-slot snapshot (`tcp`/`dns_udp`/`data_udp` × `ipv4`/`ipv6` with `alive`, `vitality`, `consecutive_failures`, `traffic_failures`) alongside existing `health` probe observations (which now also report `udp/dns/ipv6`).
+- **Tier 4 Machine-Checked Formal Verification (`proof/pulse_core/`)**:
+  - 10th untainted `cargo anneal verify` Receipt v3 (`linux_bwrap`, `status = selected_unit_verified`, `taint_reasons = []`, `spec_warnings = []`, `axioms = ["propext"]`, 2231 replayed kernel declarations, 0 `sorry`, explicit 8-case `non_vacuity_witness`).
+  - 3 additional serial `PaperLib` axiom audits passed (`ContractionDrift`, `MonotoneCoupling`, `KingmanBound`, standard axioms only, 0 `sorryAx`).
+
+### Changed
+
+- **Four-Plane Unidirectional Control-Plane Decoupling (`high_tolerance: true`)**:
+  - `PerProtocolState` vitality (`V ∈ [0, 1024]`) acts as the unified source of truth across recovery scheduling (`runner.rs`, all 6 `(ProbeDomain × IpVersion)` slots un-suspended whenever `vitality < 896` or `!alive`) and fallback routing (`policy.rs` `pick_fallback`, including startup grace-period vitality contraction without premature hard death).
+  - Default mode (`high_tolerance: false`) remains 100% upstream-compatible across all `alive` and `group` regression tests.
+
+### Fixed
+
+- **Orthogonal Cross-Family Traffic Attribution (`tcp.rs`, `udp.rs`, `tcp/dial.rs`, `udp/dial.rs`)**:
+  - Bare-node traffic successes, dial failures, and dial latency reports now attribute strictly to the destination's actual IP address family (`dst_ipver`) instead of `plan.health_family`, eliminating `V6 -> V4` fallback cross-family poisoning.
+- **Split-Horizon-Safe Non-Wiping Health Bootstrap (`alive/mod.rs`, `alive/probe.rs`, `alive/runner.rs`)**:
+  - `refresh_check_ips_in` retains previously resolved `check_url_ips` (`KeepPrev`) on transient DNS errors, `Policy` refusals, or `NetworkEpoch` churn instead of wiping the cache to `[]`; cold-start empty caches fall back provisionally to direct `bootstrap::resolve` and upgrade automatically on the next healthy tick.
+- **Epoch-Fenced `NetworkChanged` & Emergency UDP Probing (`alive/{mod,runner,probe,health}.rs`)**:
+  - `notify_network_change()` bumps a monotonic `watch::Sender<u64>` probe epoch that atomically cancels in-flight pre-flap probes, rejects stale results in `apply_probe_result`, and triggers both TCP and UDP probes (`TriggerMask::TCP | TriggerMask::UDP`).
+  - Fixed `notify_check_dns_udp` to trigger `probe_udp_in` rather than TCP-only `trigger_probe`.
+- **Family-Partitioned Fallback Cache & Pool Protection (`group/{mod,state,policy,selection}.rs`, `alive/health.rs`)**:
+  - Partitioned `fallback_cache` by `(SelectionNetwork, IpVersion)` (`[[Option<String>; 2]; 2]`) with `borrow_no_pin` on `V6 -> V4` fallback and `failure_demoted` affinity protection for `Fallback`, preventing single-family blips from hijacking the sibling family.
+  - Guarded `death_callback` with `sibling_family_alive` under `high_tolerance: true` so a single-family blip does not purge healthy sibling-family connection pools on the same node.
+- **Critical Dial Reserve Coverage (`dns/transport/dial.rs`, `probers.rs`, `alive/probe.rs`, `runtime/admission.rs`)**:
+  - Wired `scope_critical_dials` into proxied remote DNS dials, UDP/QUIC health probes, and raw TCP probes, and exempted critical admissions from the shared bulk `dial_ceiling_semaphore` so bulk connection storms or reloads cannot starve control-plane recovery.
+
 ## [0.1.0-beta.10] - 2026-12-25
 
 ### Added

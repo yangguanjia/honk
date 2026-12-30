@@ -50,6 +50,8 @@ pub(in crate::group) struct ScoreSelectionRules<'a, 'g> {
     pub(in crate::group) packet_initial_family: Option<IpVersion>,
     /// Follow the sole leaf only on the root's authorized last-resort walk.
     pub(in crate::group) sole_leaf: bool,
+    /// Pass-2 `V6 -> V4` health borrow: never overwrite the V4 `fallback_cache` pin.
+    pub(in crate::group) borrow_no_pin: bool,
 }
 
 impl Default for ScoreSelectionRules<'_, '_> {
@@ -66,6 +68,7 @@ impl Default for ScoreSelectionRules<'_, '_> {
             node_targets_only: false,
             packet_initial_family: None,
             sole_leaf: false,
+            borrow_no_pin: false,
         }
     }
 }
@@ -285,7 +288,17 @@ impl GroupManager {
             }
             let mut fallback = context.clone();
             fallback.health_family = IpVersion::V4;
-            select(&fallback, if speculative { Preview } else { Apply })
+            let borrow_rules = ScoreSelectionRules {
+                borrow_no_pin: true,
+                ..rules
+            };
+            self.selection_plan_for_target_with_effects(
+                group_name,
+                &fallback,
+                if speculative { Preview } else { Apply },
+                original,
+                (borrow_rules, trace.as_deref_mut()),
+            )
         })
     }
 
@@ -1153,16 +1166,18 @@ impl GroupManager {
                 );
                 Some(candidates.swap_remove(index))
             }
-            GroupPolicy::Fallback => {
-                let index = self.pick_fallback(
+            GroupPolicy::Fallback => self
+                .pick_fallback(
                     rows,
                     group,
                     context.network,
+                    context.probe_domain,
+                    context.health_family,
+                    rules.borrow_no_pin,
                     affinity,
                     (pin_effects, trace.as_deref_mut()),
-                );
-                Some(candidates.swap_remove(index))
-            }
+                )
+                .map(|index| candidates.swap_remove(index)),
             GroupPolicy::Score => {
                 let (preferred, pinned_via) = if context.network == SelectionNetwork::Udp {
                     self.score_tcp_affinity_target(group, rows, rules.selector)

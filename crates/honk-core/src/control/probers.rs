@@ -209,44 +209,117 @@ fn quic_probe_disabled(reason: &'static str) -> crate::degradations::Issue {
 pub(super) struct UdpDnsProbeTarget {
     raws: Vec<String>,
     resolver: Option<crate::outbound::ResolveHook>,
-    resolved: ProbeTargetCache<(SocketAddr, ScoreTarget)>,
+    resolved_v4: Option<ProbeTargetCache<(SocketAddr, ScoreTarget)>>,
+    resolved_v6: Option<ProbeTargetCache<(SocketAddr, ScoreTarget)>>,
 }
 
 impl UdpDnsProbeTarget {
     pub(super) fn new(raws: Vec<String>, resolver: Option<crate::outbound::ResolveHook>) -> Self {
-        let resolved = match honk_config::check::select_dns_check_target(&raws) {
-            Ok(Some(honk_config::check::DnsCheckTarget::Literal(target))) => {
-                Some((target, target.into()))
+        let make_cache = |target: Option<honk_config::check::DnsCheckTarget<'_>>| match target {
+            Some(honk_config::check::DnsCheckTarget::Literal(addr)) => {
+                Some(ProbeTargetCache::new(false, Some((addr, addr.into()))))
             }
-            Ok(Some(honk_config::check::DnsCheckTarget::Domain { .. })) => None,
-            Ok(None) | Err(_) => Some((DEFAULT_UDP_CHECK_DNS, DEFAULT_UDP_CHECK_DNS.into())),
+            Some(honk_config::check::DnsCheckTarget::Domain { .. }) => {
+                Some(ProbeTargetCache::new(true, None))
+            }
+            None => None,
         };
+        let (resolved_v4, resolved_v6) =
+            match honk_config::check::select_dns_check_targets_by_family(&raws) {
+                Ok([None, None]) | Err(_) => (
+                    Some(ProbeTargetCache::new(
+                        false,
+                        Some((DEFAULT_UDP_CHECK_DNS, DEFAULT_UDP_CHECK_DNS.into())),
+                    )),
+                    None,
+                ),
+                Ok([v4, v6]) => (make_cache(v4), make_cache(v6)),
+            };
         Self {
             raws,
             resolver,
-            resolved: ProbeTargetCache::new(resolved.is_none(), resolved),
+            resolved_v4,
+            resolved_v6,
         }
     }
 
-    fn port(&self) -> u16 {
-        if let Some((target, _)) = self.resolved.cached() {
-            return target.port();
+    fn port_for(&self, v6: bool) -> Option<u16> {
+        let cache = if v6 {
+            self.resolved_v6.as_ref()?
+        } else {
+            self.resolved_v4.as_ref()?
+        };
+        if let Some((target, _)) = cache.cached() {
+            return Some(target.port());
         }
-        match honk_config::check::select_dns_check_target(&self.raws) {
-            Ok(Some(honk_config::check::DnsCheckTarget::Domain { port, .. })) => port,
-            _ => DEFAULT_UDP_CHECK_DNS.port(),
+        let idx = usize::from(v6);
+        match honk_config::check::select_dns_check_targets_by_family(&self.raws) {
+            Ok(targets) => match targets[idx] {
+                Some(honk_config::check::DnsCheckTarget::Literal(addr)) => Some(addr.port()),
+                Some(honk_config::check::DnsCheckTarget::Domain { port, .. }) => Some(port),
+                None => Some(DEFAULT_UDP_CHECK_DNS.port()),
+            },
+            Err(_) => Some(DEFAULT_UDP_CHECK_DNS.port()),
         }
     }
 
     pub(super) async fn resolve(&self) -> anyhow::Result<(SocketAddr, ScoreTarget)> {
+        if let Some(target) = self.resolve_v4().await? {
+            return Ok(target);
+        }
+        if let Some(target) = self.resolve_v6().await? {
+            return Ok(target);
+        }
+        Ok((DEFAULT_UDP_CHECK_DNS, DEFAULT_UDP_CHECK_DNS.into()))
+    }
+
+    pub(super) async fn resolve_v4(&self) -> anyhow::Result<Option<(SocketAddr, ScoreTarget)>> {
+        let Some(cache) = &self.resolved_v4 else {
+            return Ok(None);
+        };
         // Only successful initialization is pinned; refusal or cancellation permits
         // a later health cycle to retry the same configured target.
-        self.resolved
+        cache
             .resolve(|| async {
                 let target = resolve_udp_check_target(&self.raws, self.resolver.clone()).await?;
                 Ok((target, udp_probe_identity(&self.raws, target)))
             })
             .await
+            .map(Some)
+    }
+
+    pub(super) async fn resolve_v6(&self) -> anyhow::Result<Option<(SocketAddr, ScoreTarget)>> {
+        let Some(cache) = &self.resolved_v6 else {
+            return Ok(None);
+        };
+        cache
+            .resolve(|| async {
+                if let Ok([_, Some(target)]) =
+                    honk_config::check::select_dns_check_targets_by_family(&self.raws)
+                {
+                    match target {
+                        honk_config::check::DnsCheckTarget::Literal(addr) => {
+                            return Ok((addr, addr.into()));
+                        }
+                        honk_config::check::DnsCheckTarget::Domain { host, port } => {
+                            if let Some(&addr) = honk_outbound::bootstrap::resolve_probe_target(
+                                host,
+                                port,
+                                self.resolver.clone(),
+                            )
+                            .await?
+                            .iter()
+                            .find(|addr| addr.is_ipv6())
+                            {
+                                return Ok((addr, ScoreTarget::domain(host, port)));
+                            }
+                        }
+                    }
+                }
+                anyhow::bail!("no IPv6 UDP DNS check target resolved")
+            })
+            .await
+            .map(Some)
     }
 }
 
@@ -298,11 +371,7 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
         let quic_score_target = self.quic_score_target.clone();
 
         Box::pin(async move {
-            let skipped = || honk_outbound::alive::UdpProbeOutcome {
-                dns: None,
-                data_path: None,
-                observations: [None, None],
-            };
+            let skipped = honk_outbound::alive::UdpProbeOutcome::default;
             if cancel.is_cancelled() || (!domains.dns && !domains.data) {
                 return skipped();
             }
@@ -321,7 +390,8 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                 return skipped();
             };
             let allows_port = |port| honk_outbound::descriptor::udp_target_allowed(terminal, port);
-            let dns_allowed = domains.dns && allows_port(dns_probe.port());
+            let dns_v4_allowed = domains.dns && dns_probe.port_for(false).is_some_and(allows_port);
+            let dns_v6_allowed = domains.dns && dns_probe.port_for(true).is_some_and(allows_port);
             let data_allowed = domains.data
                 && quic_score_target.as_ref().is_some_and(|target| {
                     target.port.is_some_and(allows_port)
@@ -332,7 +402,7 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                                         && manager.group_reaches_node(&g.name, node.id)
                                 })))
                 });
-            if !dns_allowed && !data_allowed {
+            if !dns_v4_allowed && !dns_v6_allowed && !data_allowed {
                 return skipped();
             }
             let connect_timeout = Duration::from_millis(config.global.connect_timeout_ms);
@@ -345,75 +415,98 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                 Err(_) => return skipped(),
             };
             let deadline = tokio::time::Instant::now() + timeout;
-            let mut dns_observation = None;
-            let dns = async {
-                if !dns_allowed {
-                    return None;
-                }
-                let (dns_target, dns_identity) = &cancel
-                    .run(tokio::time::timeout_at(
-                        deadline,
-                        cancel.scope_resolution(dns_probe.resolve()),
-                    ))
-                    .await?
-                    .ok()?
-                    .ok()?;
-                if !allows_port(dns_target.port()) {
-                    return None;
-                }
-                let io = cancel.acquire_io(deadline).await.ok()?;
-                if generation.is_shutdown() {
-                    return None;
-                }
-                let start = std::time::Instant::now();
-                let attempt = async {
-                    let transport = runtime
-                        .scope_tasks(generation.scope_dials(packet.dial_udp_transport_runtime(
-                            runtime.clone(),
-                            *dns_target,
-                            None,
-                            connect_timeout,
-                        )))
-                        .await?;
-                    crate::dns::probe::udp_dns_probe(&*transport).await
-                };
-                let result = cancel
-                    .run(tokio::time::timeout_at(deadline, attempt))
-                    .await?;
-                drop(io);
-                let elapsed = start.elapsed();
-                if !matches!(&result, Ok(Err(e)) if is_local_refusal(e.as_ref())) {
-                    let sample = result.as_ref().ok().and_then(|r| r.as_ref().ok());
-                    let latency = sample.map(|s| s.latency);
-                    dns_observation = Some(HealthObservation::probe(
-                        ProbeDomain::DnsUdp,
-                        HealthMeasurement::DnsRoundTrip,
-                        target_family(*dns_target),
-                        latency,
-                        sample.map_or_else(std::time::SystemTime::now, |s| s.observed_at),
-                    ));
-                    let host = match dns_identity {
-                        ScoreTarget::Domain { host, .. } => host.as_ref(),
-                        ScoreTarget::Socket(_) => "",
+            let probe_single_dns = |allowed: bool, is_v6: bool| {
+                let dns_probe = Arc::clone(&dns_probe);
+                let runtime = Arc::clone(&runtime);
+                let cancel = cancel.clone();
+                async move {
+                    if !allowed {
+                        return (None, None);
+                    }
+                    let resolved = if is_v6 {
+                        cancel
+                            .run(tokio::time::timeout_at(
+                                deadline,
+                                cancel.scope_resolution(dns_probe.resolve_v6()),
+                            ))
+                            .await
+                    } else {
+                        cancel
+                            .run(tokio::time::timeout_at(
+                                deadline,
+                                cancel.scope_resolution(dns_probe.resolve_v4()),
+                            ))
+                            .await
                     };
-                    cancel.measured(
-                        manager,
-                        node.id,
-                        (ProbeDomain::DnsUdp, *dns_target, host, "DNS"),
-                        start,
-                        latency,
-                    );
+                    let Some(Ok(Ok(Some((dns_target, dns_identity))))) = resolved else {
+                        return (None, None);
+                    };
+                    if !allows_port(dns_target.port()) {
+                        return (None, None);
+                    }
+                    let Ok(io) = cancel.acquire_io(deadline).await else {
+                        return (None, None);
+                    };
+                    if generation.is_shutdown() {
+                        return (None, None);
+                    }
+                    let start = std::time::Instant::now();
+                    let attempt = async {
+                        let transport = runtime
+                            .scope_tasks(generation.scope_critical_dials(
+                                packet.dial_udp_transport_runtime(
+                                    runtime.clone(),
+                                    dns_target,
+                                    None,
+                                    connect_timeout,
+                                ),
+                            ))
+                            .await?;
+                        crate::dns::probe::udp_dns_probe(&*transport).await
+                    };
+                    let Some(result) = cancel
+                        .run(tokio::time::timeout_at(deadline, attempt))
+                        .await
+                    else {
+                        return (None, None);
+                    };
+                    drop(io);
+                    let elapsed = start.elapsed();
+                    let mut observation = None;
+                    if !matches!(&result, Ok(Err(e)) if is_local_refusal(e.as_ref())) {
+                        let sample = result.as_ref().ok().and_then(|r| r.as_ref().ok());
+                        let latency = sample.map(|s| s.latency);
+                        observation = Some(HealthObservation::probe(
+                            ProbeDomain::DnsUdp,
+                            HealthMeasurement::DnsRoundTrip,
+                            target_family(dns_target),
+                            latency,
+                            sample.map_or_else(std::time::SystemTime::now, |s| s.observed_at),
+                        ));
+                        let host = match &dns_identity {
+                            ScoreTarget::Domain { host, .. } => host.as_ref(),
+                            ScoreTarget::Socket(_) => "",
+                        };
+                        cancel.measured(
+                            manager,
+                            node.id,
+                            (ProbeDomain::DnsUdp, dns_target, host, "DNS"),
+                            start,
+                            latency,
+                        );
+                    }
+                    let outcome = Some(match result {
+                        Ok(r) => r
+                            .map(|_| elapsed)
+                            .map_err(|e| e.context("UDP probe failed")),
+                        Err(_) => Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "UDP probe timeout",
+                        )
+                        .into()),
+                    });
+                    (outcome, observation)
                 }
-                Some(match result {
-                    Ok(r) => r
-                        .map(|_| elapsed)
-                        .map_err(|e| e.context("UDP probe failed")),
-                    Err(_) => Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "UDP probe timeout",
-                    )
-                    .into()),
-                })
             };
             let mut data_observation = None;
             let data = async {
@@ -458,15 +551,25 @@ impl honk_outbound::alive::UdpProber for ProxyUdpProber {
                 }
                 Some(result)
             };
-            let (dns, data_path) = tokio::join!(dns, data);
-            if ephemeral.is_none() && (dns_observation.is_some() || data_observation.is_some()) {
+            let ((dns, dns_observation), (dns_v6, dns_v6_observation), data_path) = tokio::join!(
+                probe_single_dns(dns_v4_allowed, false),
+                probe_single_dns(dns_v6_allowed, true),
+                data
+            );
+            if ephemeral.is_none()
+                && (dns_observation.is_some()
+                    || dns_v6_observation.is_some()
+                    || data_observation.is_some())
+            {
                 stats.mark_warm(node.id, crate::stats::WarmReason::Health);
             }
             close_ephemeral(ephemeral, &cancel).await;
             honk_outbound::alive::UdpProbeOutcome {
                 dns,
+                dns_v6,
                 data_path,
                 observations: [dns_observation, data_observation.map(|(o, _)| o)],
+                dns_v6_observation,
             }
         })
     }
@@ -498,12 +601,14 @@ async fn quic_data_probe(
         let Some(transport) = cancel
             .run(tokio::time::timeout_at(
                 deadline,
-                runtime.scope_tasks(generation.scope_dials(packet.dial_udp_transport_runtime(
-                    Arc::clone(&runtime),
-                    target.addr,
-                    target_domain,
-                    connect_timeout,
-                ))),
+                runtime.scope_tasks(generation.scope_critical_dials(
+                    packet.dial_udp_transport_runtime(
+                        Arc::clone(&runtime),
+                        target.addr,
+                        target_domain,
+                        connect_timeout,
+                    ),
+                )),
             ))
             .await
         else {

@@ -32,6 +32,7 @@ impl UdpProber for Calls {
                 dns: Some(Ok(Duration::from_millis(1))),
                 data_path: None,
                 observations: [None, None],
+                ..Default::default()
             }
         })
     }

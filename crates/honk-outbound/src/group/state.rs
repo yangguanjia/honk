@@ -687,10 +687,23 @@ impl GroupManager {
         group_name: &str,
         network: SelectionNetwork,
     ) -> Option<String> {
+        self.fallback_cache.read().get(group_name).and_then(|pins| {
+            pins[network.slot()][IpVersion::V4.slot()]
+                .clone()
+                .or_else(|| pins[network.slot()][IpVersion::V6.slot()].clone())
+        })
+    }
+
+    pub fn get_fallback_selection_for_family(
+        &self,
+        group_name: &str,
+        network: SelectionNetwork,
+        family: IpVersion,
+    ) -> Option<String> {
         self.fallback_cache
             .read()
             .get(group_name)
-            .and_then(|pins| pins[network.slot()].clone())
+            .and_then(|pins| pins[network.slot()][family.slot()].clone())
     }
 
     /// Carry incumbents, not overrides, across a membership refresh. A display
@@ -720,10 +733,12 @@ impl GroupManager {
         *self.urltest_cache.write() = urltest;
         let mut fallback = old.fallback_cache.read().clone();
         fallback.retain(|name, pins| {
-            for pin in &mut *pins {
-                pin.take_if(|tag| !retained(name, tag));
+            for net in &mut *pins {
+                for pin in net {
+                    pin.take_if(|tag| !retained(name, tag));
+                }
             }
-            pins.iter().any(Option::is_some)
+            pins.iter().flatten().any(Option::is_some)
         });
         *self.fallback_cache.write() = fallback;
     }
@@ -764,11 +779,12 @@ impl GroupManager {
         &self,
         group: &Group,
         network: SelectionNetwork,
+        family: IpVersion,
         candidate: &Candidate,
     ) -> bool {
         let mut cache = self.fallback_cache.write();
         let pins = cache.entry(group.name.clone()).or_default();
-        let pin = &mut pins[network.slot()];
+        let pin = &mut pins[network.slot()][family.slot()];
         let changed = pin
             .as_deref()
             .map(|old| old != candidate.tag())

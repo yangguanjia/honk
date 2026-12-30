@@ -364,14 +364,15 @@ impl GroupManager {
             (by_tag(&entry.tag)?, entry.latency)
         } else {
             let cache = self.fallback_cache.read();
-            (
-                by_tag(cache.get(&group.name)?[tcp.slot()].as_deref()?)?,
-                Duration::MAX,
-            )
+            let pins = cache.get(&group.name)?;
+            let tag = pins[tcp.slot()][family.slot()]
+                .as_deref()
+                .or_else(|| pins[tcp.slot()][IpVersion::V4.slot()].as_deref())?;
+            (by_tag(tag)?, Duration::MAX)
         };
         let demoted =
             |r: &Candidate<'_>| self.failure_demoted(r.node, SelectionNetwork::Udp, family, None);
-        if group.policy == GroupPolicy::URLTest
+        if matches!(group.policy, GroupPolicy::URLTest | GroupPolicy::Fallback)
             && demoted(&rows[index])
             && !rows.iter().all(demoted)
         {
@@ -384,7 +385,9 @@ impl GroupManager {
         &self,
         group: &Group,
         c: &Candidate<'_>,
+        family: IpVersion,
         latency: Duration,
+        borrow_no_pin: bool,
         effects: SelectionEffects,
         mut trace: Option<&mut GroupTrace>,
     ) {
@@ -413,15 +416,16 @@ impl GroupManager {
             self.fallback_cache
                 .read()
                 .get(&group.name)
-                .and_then(|s| s[udp.slot()].as_deref())
+                .and_then(|s| s[udp.slot()][family.slot()].as_deref())
                 .is_some_and(unchanged)
         };
         if effects.applies()
+            && !borrow_no_pin
             && !same
             && if urltest {
                 self.cache_urltest_selection(group, udp, c, latency)
             } else {
-                self.cache_fallback_selection(group, udp, c)
+                self.cache_fallback_selection(group, udp, family, c)
             }
         {
             self.maybe_interrupt(&group.name, udp);
@@ -438,7 +442,7 @@ impl GroupManager {
         (effects, mut trace): (SelectionEffects, Option<&mut GroupTrace>),
     ) -> Candidate<'a> {
         if let Some((index, latency)) = affinity {
-            self.pick_affinity(group, &candidates[index], latency, effects, trace);
+            self.pick_affinity(group, &candidates[index], ipver, latency, false, effects, trace);
             return candidates[index].clone();
         }
         let tolerance = Duration::from_millis(group.tolerance.max(1));
@@ -588,17 +592,103 @@ impl GroupManager {
     }
 
     /// Fallback keeps a live selection unless UDP can rejoin TCP.
+    /// Under `high_tolerance: true`, delegates to the formally verified `pulse_core`
+    /// vitality Schmitt-Trigger (`H=512, δ=128`) with Kingman blackout pacing (`max < 256`).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn pick_fallback(
         &self,
         candidates: &[Candidate<'_>],
         group: &Group,
         network: SelectionNetwork,
+        domain: ProbeDomain,
+        family: IpVersion,
+        borrow_no_pin: bool,
         affinity: Option<(usize, Duration)>,
         (effects, mut trace): (SelectionEffects, Option<&mut GroupTrace>),
-    ) -> usize {
+    ) -> Option<usize> {
+        let ht_alive = self
+            .alive_set
+            .as_ref()
+            .filter(|alive| alive.high_tolerance());
+        if let Some(alive) = ht_alive {
+            if candidates.len() >= 2 {
+                let v_p = alive.vitality_for(candidates[0].node.id, domain, family);
+                let v_s = alive.vitality_for(candidates[1].node.id, domain, family);
+                if crate::alive::pulse_core::in_blackout_pacing(v_p, v_s) {
+                    let trial_idx = if v_s > v_p { 1 } else { 0 };
+                    if !effects.applies()
+                        || alive.try_claim_blackout_trial(
+                            candidates[trial_idx].node.id,
+                            domain,
+                            family,
+                        )
+                    {
+                        if let Some(d) = trace.and_then(GroupTrace::row) {
+                            d.reason = "pulse_blackout_trial";
+                        }
+                        return Some(trial_idx);
+                    }
+                    if let Some(d) = trace.and_then(GroupTrace::row) {
+                        d.reason = "pulse_blackout_paced";
+                    }
+                    return None;
+                }
+                let incumbent_is_standby = self
+                    .fallback_cache
+                    .read()
+                    .get(&group.name)
+                    .and_then(|pins| pins[network.slot()][family.slot()].as_deref())
+                    .is_some_and(|tag| tag == candidates[1].tag());
+                let picked = usize::from(crate::alive::pulse_core::pulse_select(
+                    incumbent_is_standby,
+                    v_p,
+                    v_s,
+                ));
+                if let Some(d) = trace.and_then(GroupTrace::row) {
+                    d.reason = if picked == 0 {
+                        "pulse_primary"
+                    } else {
+                        "pulse_standby"
+                    };
+                }
+                if effects.applies()
+                    && !borrow_no_pin
+                    && self.cache_fallback_selection(group, network, family, &candidates[picked])
+                {
+                    self.maybe_interrupt(&group.name, network);
+                }
+                return Some(picked);
+            }
+            let v_p = alive.vitality_for(candidates[0].node.id, domain, family);
+            if crate::alive::pulse_core::in_blackout_pacing(v_p, 0)
+                && effects.applies()
+                && !alive.try_claim_blackout_trial(candidates[0].node.id, domain, family)
+            {
+                if let Some(d) = trace.and_then(GroupTrace::row) {
+                    d.reason = "pulse_blackout_paced";
+                }
+                return None;
+            }
+            if effects.applies()
+                && !borrow_no_pin
+                && self.cache_fallback_selection(group, network, family, &candidates[0])
+            {
+                self.maybe_interrupt(&group.name, network);
+            }
+            return Some(0);
+        }
+
         if let Some((index, latency)) = affinity {
-            self.pick_affinity(group, &candidates[index], latency, effects, trace);
-            return index;
+            self.pick_affinity(
+                group,
+                &candidates[index],
+                IpVersion::V4,
+                latency,
+                false,
+                effects,
+                trace,
+            );
+            return Some(index);
         }
         if let Some(d) = trace.as_deref_mut().and_then(GroupTrace::row) {
             d.reason = "first_alive";
@@ -607,7 +697,7 @@ impl GroupManager {
             let cache = self.fallback_cache.read();
             if let Some(pinned) = cache
                 .get(&group.name)
-                .and_then(|pins| pins[network.slot()].as_deref())
+                .and_then(|pins| pins[network.slot()][IpVersion::V4.slot()].as_deref())
                 .inspect(|pinned| {
                     if let Some(t) = trace.as_deref_mut() {
                         t.previous_tag(self, group, pinned);
@@ -618,13 +708,15 @@ impl GroupManager {
                 if let Some(d) = trace.and_then(GroupTrace::row) {
                     d.reason = "pinned_alive";
                 };
-                return index;
+                return Some(index);
             }
         }
-        if effects.applies() && self.cache_fallback_selection(group, network, &candidates[0]) {
+        if effects.applies()
+            && self.cache_fallback_selection(group, network, IpVersion::V4, &candidates[0])
+        {
             self.maybe_interrupt(&group.name, network);
         }
-        0
+        Some(0)
     }
 
     /// Pick the candidate with the lowest probe latency from alive_set.

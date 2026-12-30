@@ -978,7 +978,7 @@ impl ControlPlaneHandle {
                 }
                 let dial_deadline =
                     held.unwrap_or_else(|| tokio::time::Instant::now() + overall_dial_timeout);
-                let health_ipver = plan.health_family;
+                let dst_ipver = ipver;
                 let race = async |plan: &ResolvedScorePlan,
                                   deadline,
                                   cold,
@@ -1315,7 +1315,7 @@ impl ControlPlaneHandle {
                                 close: close_signal.clone(),
                                 meter: flow_meter,
                                 bare_health: bare_health_owner
-                                    .map(|id| (Arc::clone(&self.alive_set), id, health_ipver)),
+                                    .map(|id| (Arc::clone(&self.alive_set), id, dst_ipver)),
                                 observation: std::mem::take(&mut observation),
                                 relay_observer: winner_observer,
                                 stats: Arc::clone(&self.stats),
@@ -1434,7 +1434,7 @@ impl ControlPlaneHandle {
                         honk_outbound::alive::HealthSignal::TrafficSuccess(
                             owner,
                             ProbeDomain::Tcp,
-                            health_ipver,
+                            dst_ipver,
                         ),
                     );
                 }
@@ -1445,7 +1445,7 @@ impl ControlPlaneHandle {
                     self.alive_set.apply_bare_health_effect(
                         owner,
                         ProbeDomain::Tcp,
-                        health_ipver,
+                        dst_ipver,
                         effect,
                     );
                 }

@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "compilation": {
+    "source_root": "../../crates/honk-outbound/src/alive",
+    "crate_root": "pulse_core.rs",
+    "crate_name": "pulse_core",
+    "source_files": ["pulse_core.rs"]
+  },
+  "scope": {
+    "kind": "selected_unit",
+    "roots": ["pulse_select"]
+  },
+  "proof": {
+    "source_root": ".",
+    "sources": [
+      { "module": "Spec", "path": "Spec.lean", "role": "specification" },
+      { "module": "Proof", "path": "Proof.lean", "role": "proof" }
+    ]
+  }
+}
